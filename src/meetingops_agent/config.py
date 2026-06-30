@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+def _int_env(name: str, default: int | None = None) -> int | None:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    return int(value)
+
+
+def _float_env(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+def _json_env(name: str, default: dict | None) -> dict:
+    """Parse a JSON environment variable into a dict."""
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default or {}
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return default or {}
+
+
+@dataclass(frozen=True)
+class Settings:
+    discord_bot_token: str
+    fireflies_api_key: str
+    discord_channel_id: int | None = None
+    discord_guild_id: int | None = None
+    fireflies_poll_seconds: int = 300
+    fireflies_transcript_limit: int = 5
+    fireflies_api_url: str = "https://api.fireflies.ai/graphql"
+    openai_api_key: str | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-4o-mini"
+    discord_message_limit: int = 1900
+    # Discord user mapping: {"Owner Name": "discord_user_id"}
+    discord_user_mapping: dict[str, str] = field(default_factory=dict)
+    database_path: str = "./data/meetingops.db"
+    log_level: str = "INFO"
+    log_file: str | None = None
+    fireflies_max_retries: int = 3
+    fireflies_retry_base_seconds: float = 2.0
+
+    @classmethod
+    def from_env(cls, env_file: str | Path | None = ".env") -> "Settings":
+        if env_file:
+            load_dotenv(env_file)
+        discord_token = os.getenv("DISCORD_BOT_TOKEN", "")
+        fireflies_key = os.getenv("FIREFLIES_API_KEY", "")
+        if not discord_token:
+            raise RuntimeError("DISCORD_BOT_TOKEN is required")
+        if not fireflies_key:
+            raise RuntimeError("FIREFLIES_API_KEY is required")
+        return cls(
+            discord_bot_token=discord_token,
+            fireflies_api_key=fireflies_key,
+            discord_channel_id=_int_env("DISCORD_CHANNEL_ID"),
+            discord_guild_id=_int_env("DISCORD_GUILD_ID"),
+            fireflies_poll_seconds=_int_env("FIREFLIES_POLL_SECONDS", 300),
+            fireflies_transcript_limit=_int_env("FIREFLIES_TRANSCRIPT_LIMIT", 5) or 5,
+            fireflies_api_url=os.getenv("FIREFLIES_API_URL", "https://api.fireflies.ai/graphql"),
+            openai_api_key=os.getenv("OPENAI_API_KEY") or None,
+            openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+            discord_message_limit=_int_env("DISCORD_MESSAGE_LIMIT", 1900) or 1900,
+            discord_user_mapping=_json_env("DISCORD_USER_MAPPING", {}),
+            database_path=os.getenv("DATABASE_PATH", "./data/meetingops.db"),
+            log_level=os.getenv("LOG_LEVEL", "INFO"),
+            log_file=os.getenv("LOG_FILE") or None,
+            fireflies_max_retries=_int_env("FIREFLIES_MAX_RETRIES", 3) or 3,
+            fireflies_retry_base_seconds=_float_env("FIREFLIES_RETRY_BASE_SECONDS", 2.0),
+        )
