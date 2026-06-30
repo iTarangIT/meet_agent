@@ -1,4 +1,4 @@
-from meetingops_agent.formatters import format_action_items, format_meeting
+from meetingops_agent.formatters import format_meeting, format_open_tasks
 from meetingops_agent.models import ActionItem, MeetingAnalysis, Transcript
 from meetingops_agent.runtime import RuntimeStore
 
@@ -98,6 +98,6 @@ def test_runtime_store_tracks_latest_tasks_and_searches_transcripts():
     assert store.latest == analysis
     assert store.pending_tasks("priya")[0].task == "Contact dealers."
     assert store.search("integration") == [analysis]
-    formatted = format_action_items(store.pending_tasks())
+    formatted = format_open_tasks(store.open_tasks())
     assert "👤 Priya" in formatted
-    assert "• Contact dealers — no deadline" in formatted
+    assert "• [#1] Contact dealers — no deadline" in formatted

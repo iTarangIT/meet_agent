@@ -25,6 +25,21 @@ CREATE TABLE IF NOT EXISTS transcripts (
     meeting_id TEXT PRIMARY KEY,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL DEFAULT 'meeting',
+    meeting_id TEXT,
+    ordinal INTEGER,
+    owner TEXT NOT NULL,
+    task TEXT NOT NULL,
+    due_label TEXT,
+    due_date TEXT,
+    constraint_text TEXT,
+    discord_mention TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT,
+    UNIQUE(meeting_id, ordinal)
+);
 """
 
 
@@ -89,6 +104,76 @@ class MeetingStore:
     def all_transcripts(self) -> dict[str, dict[str, Any]]:
         rows = self.conn.execute("SELECT meeting_id, payload FROM transcripts").fetchall()
         return {row["meeting_id"]: json.loads(row["payload"]) for row in rows}
+
+    # --- tasks ---------------------------------------------------------------
+
+    def sync_meeting_tasks(self, rows: list[dict[str, Any]]) -> None:
+        """Idempotently insert meeting tasks. INSERT OR IGNORE on (meeting_id,
+        ordinal) means re-syncing a meeting never duplicates a row nor resets a
+        task already marked done."""
+        if not rows:
+            return
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO tasks "
+            "(source, meeting_id, ordinal, owner, task, due_label, due_date, "
+            "constraint_text, discord_mention, status, created_at) VALUES "
+            "(:source, :meeting_id, :ordinal, :owner, :task, :due_label, :due_date, "
+            ":constraint_text, :discord_mention, :status, :created_at)",
+            rows,
+        )
+        self.conn.commit()
+
+    def add_manual_task(
+        self,
+        owner: str,
+        task: str,
+        due_label: str | None,
+        due_date: str | None,
+        discord_mention: str | None,
+        created_at: str,
+    ) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO tasks (source, owner, task, due_label, due_date, "
+            "discord_mention, status, created_at) VALUES "
+            "('manual', ?, ?, ?, ?, ?, 'pending', ?)",
+            (owner, task, due_label, due_date, discord_mention, created_at),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def set_task_status(self, task_id: int, status: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE tasks SET status = ? WHERE id = ?", (status, task_id)
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def remove_task(self, task_id: int) -> bool:
+        cur = self.conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def update_task_due(self, task_id: int, due_label: str | None, due_date: str | None) -> bool:
+        cur = self.conn.execute(
+            "UPDATE tasks SET due_label = ?, due_date = ? WHERE id = ?",
+            (due_label, due_date, task_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def get_task(self, task_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def open_tasks(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM tasks WHERE status = 'pending' ORDER BY id"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def all_tasks(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
 
     def close(self) -> None:
         self.conn.close()

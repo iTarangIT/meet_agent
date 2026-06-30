@@ -3,6 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+# Minimum confidence for an action item to be trusted/surfaced. Shared so the
+# analyzer, formatters, and task sync never drift apart.
+CONFIDENCE_THRESHOLD = 0.85
+
 
 @dataclass(frozen=True)
 class Transcript:
@@ -82,6 +86,58 @@ class ActionItem:
 
 
 @dataclass(frozen=True)
+class Task:
+    """A tracked task in the unified tasks table (manual or meeting-extracted)."""
+
+    id: int
+    source: str  # 'meeting' | 'manual'
+    meeting_id: str | None
+    ordinal: int | None
+    owner: str
+    task: str
+    due_label: str | None  # human label, e.g. "Friday" / "Not specified"
+    due_date: str | None  # absolute ISO date "2026-07-03", or None
+    constraint: str | None
+    discord_mention: str | None
+    status: str = "pending"  # 'pending' | 'done'
+    created_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "source": self.source,
+            "meeting_id": self.meeting_id,
+            "ordinal": self.ordinal,
+            "owner": self.owner,
+            "task": self.task,
+            "due_label": self.due_label,
+            "due_date": self.due_date,
+            "constraint": self.constraint,
+            "discord_mention": self.discord_mention,
+            "status": self.status,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_row(cls, row: Any) -> "Task":
+        """Build a Task from a sqlite3.Row (maps constraint_text -> constraint)."""
+        return cls(
+            id=row["id"],
+            source=row["source"],
+            meeting_id=row["meeting_id"],
+            ordinal=row["ordinal"],
+            owner=row["owner"],
+            task=row["task"],
+            due_label=row["due_label"],
+            due_date=row["due_date"],
+            constraint=row["constraint_text"],
+            discord_mention=row["discord_mention"],
+            status=row["status"],
+            created_at=row["created_at"],
+        )
+
+
+@dataclass(frozen=True)
 class MeetingAnalysis:
     meeting_id: str
     title: str
@@ -145,6 +201,6 @@ class MeetingAnalysis:
                     "constraint": item.constraint,
                 }
                 for item in self.action_items
-                if item.confidence >= 0.85 and item.evidence
+                if item.confidence >= CONFIDENCE_THRESHOLD and item.evidence
             ],
         }

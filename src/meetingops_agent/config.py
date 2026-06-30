@@ -2,10 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from .dates import time_in_tz
+
+_WEEKDAY_NAMES = {
+    "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
+}
 
 
 def _int_env(name: str, default: int | None = None) -> int | None:
@@ -13,6 +21,35 @@ def _int_env(name: str, default: int | None = None) -> int | None:
     if value is None or value == "":
         return default
     return int(value)
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _digest_days_env(name: str, default: frozenset[int]) -> frozenset[int]:
+    """Parse digest days as 'Mon-Sat', 'Mon,Tue,Wed', or '0,1,2,3,4,5'."""
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    text = value.strip().lower()
+    match = re.fullmatch(r"(mon|tue|wed|thu|fri|sat|sun)-(mon|tue|wed|thu|fri|sat|sun)", text)
+    if match:
+        start, end = _WEEKDAY_NAMES[match.group(1)], _WEEKDAY_NAMES[match.group(2)]
+        if start <= end:
+            return frozenset(range(start, end + 1))
+    days: set[int] = set()
+    for token in re.split(r"[,\s]+", text):
+        if not token:
+            continue
+        if token in _WEEKDAY_NAMES:
+            days.add(_WEEKDAY_NAMES[token])
+        elif token.isdigit() and 0 <= int(token) <= 6:
+            days.add(int(token))
+    return frozenset(days) if days else default
 
 
 def _float_env(name: str, default: float) -> float:
@@ -56,6 +93,13 @@ class Settings:
     log_file: str | None = None
     fireflies_max_retries: int = 3
     fireflies_retry_base_seconds: float = 2.0
+    daily_digest_enabled: bool = True
+    daily_digest_time: str = "09:30"
+    daily_digest_tz: str = "Asia/Kolkata"
+    daily_digest_days: frozenset[int] = frozenset({0, 1, 2, 3, 4, 5})  # Mon-Sat
+
+    def digest_time_obj(self) -> time:
+        return time_in_tz(self.daily_digest_time, self.daily_digest_tz)
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = ".env") -> "Settings":
@@ -85,4 +129,8 @@ class Settings:
             log_file=os.getenv("LOG_FILE") or None,
             fireflies_max_retries=_int_env("FIREFLIES_MAX_RETRIES", 3) or 3,
             fireflies_retry_base_seconds=_float_env("FIREFLIES_RETRY_BASE_SECONDS", 2.0),
+            daily_digest_enabled=_bool_env("DAILY_DIGEST_ENABLED", True),
+            daily_digest_time=os.getenv("DAILY_DIGEST_TIME", "09:30") or "09:30",
+            daily_digest_tz=os.getenv("DAILY_DIGEST_TZ", "Asia/Kolkata") or "Asia/Kolkata",
+            daily_digest_days=_digest_days_env("DAILY_DIGEST_DAYS", frozenset({0, 1, 2, 3, 4, 5})),
         )

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
-from .models import ActionItem, MeetingAnalysis, Transcript
+from .dates import anchor_due, parse_base_date
+from .models import CONFIDENCE_THRESHOLD, MeetingAnalysis, Task, Transcript
 from .store import MeetingStore
 
 logger = logging.getLogger(__name__)
@@ -14,13 +15,44 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
 
 
+def _rows_for_analysis(analysis: MeetingAnalysis) -> list[dict]:
+    """Build idempotent task rows for a meeting's trusted action items.
+
+    ordinal is the index in the *full* action_items list (a stable natural key),
+    so re-analysis never shifts an existing task's identity.
+    """
+    base = parse_base_date(analysis.date)
+    rows: list[dict] = []
+    for index, item in enumerate(analysis.action_items):
+        if not (item.confidence >= CONFIDENCE_THRESHOLD and item.evidence):
+            continue
+        rows.append(
+            {
+                "source": "meeting",
+                "meeting_id": analysis.meeting_id,
+                "ordinal": index,
+                "owner": item.owner,
+                "task": item.task,
+                "due_label": item.dueDate,
+                "due_date": anchor_due(item.dueDate, base),
+                "constraint_text": item.constraint,
+                "discord_mention": item.discordMention,
+                "status": "pending",
+                "created_at": _now_iso(),
+            }
+        )
+    return rows
+
+
 @dataclass
 class RuntimeStore:
     store: MeetingStore | None = None
     processed_meeting_ids: set[str] = field(default_factory=set)
     analyses: list[MeetingAnalysis] = field(default_factory=list)
     transcripts: dict[str, Transcript] = field(default_factory=dict)
-    tasks: list[ActionItem] = field(default_factory=list)
+    tasks: list[Task] = field(default_factory=list)
+    _task_seq: int = 0
+    _synced_keys: set[tuple] = field(default_factory=set)
 
     def hydrate(self) -> None:
         if not self.store:
@@ -29,15 +61,21 @@ class RuntimeStore:
         for payload in self.store.all_analyses():
             analysis = MeetingAnalysis.from_dict(payload)
             self.analyses.append(analysis)
-            self.tasks.extend(analysis.action_items)
+            # Backfill the tasks table from already-stored meetings (idempotent).
+            self.store.sync_meeting_tasks(_rows_for_analysis(analysis))
         self.transcripts = {
             mid: Transcript.from_dict(payload)
             for mid, payload in self.store.all_transcripts().items()
         }
+        self._reload_tasks()
         logger.info(
-            "Hydrated %d analyses, %d transcripts from store",
-            len(self.analyses), len(self.transcripts),
+            "Hydrated %d analyses, %d transcripts, %d tasks from store",
+            len(self.analyses), len(self.transcripts), len(self.tasks),
         )
+
+    def _reload_tasks(self) -> None:
+        if self.store:
+            self.tasks = [Task.from_row(row) for row in self.store.all_tasks()]
 
     def _add_memory(self, transcript: Transcript, analysis: MeetingAnalysis) -> None:
         if transcript.id in self.processed_meeting_ids:
@@ -45,7 +83,37 @@ class RuntimeStore:
         self.processed_meeting_ids.add(transcript.id)
         self.transcripts[transcript.id] = transcript
         self.analyses.append(analysis)
-        self.tasks.extend(analysis.action_items)
+
+    def _sync(self, analysis: MeetingAnalysis) -> None:
+        rows = _rows_for_analysis(analysis)
+        if self.store:
+            self.store.sync_meeting_tasks(rows)
+            self._reload_tasks()
+            return
+        for row in rows:  # storeless: mirror INSERT OR IGNORE with synthetic ids
+            key = (row["meeting_id"], row["ordinal"])
+            if key in self._synced_keys:
+                continue
+            self._synced_keys.add(key)
+            self._task_seq += 1
+            self.tasks.append(self._row_to_task(self._task_seq, row))
+
+    @staticmethod
+    def _row_to_task(task_id: int, row: dict) -> Task:
+        return Task(
+            id=task_id,
+            source=row["source"],
+            meeting_id=row.get("meeting_id"),
+            ordinal=row.get("ordinal"),
+            owner=row["owner"],
+            task=row["task"],
+            due_label=row.get("due_label"),
+            due_date=row.get("due_date"),
+            constraint=row.get("constraint_text"),
+            discord_mention=row.get("discord_mention"),
+            status=row.get("status", "pending"),
+            created_at=row.get("created_at"),
+        )
 
     def save_analysis(self, transcript: Transcript, analysis: MeetingAnalysis, posted: bool = False) -> None:
         self._add_memory(transcript, analysis)
@@ -54,6 +122,7 @@ class RuntimeStore:
             self.store.save_transcript(transcript.id, transcript.to_dict())
             self.store.save_analysis(transcript.id, analysis.to_dict(), analysis.date, now)
             self.store.upsert_meeting(transcript.id, analysis.title, now, posted=posted)
+        self._sync(analysis)
 
     def add(self, transcript: Transcript, analysis: MeetingAnalysis) -> None:
         # Backward-compatible: persist and mark posted in one shot.
@@ -73,12 +142,89 @@ class RuntimeStore:
     def latest(self) -> MeetingAnalysis | None:
         return self.analyses[-1] if self.analyses else None
 
-    def pending_tasks(self, owner: str | None = None) -> list[ActionItem]:
-        tasks = [task for task in self.tasks if task.status == "pending"]
+    # --- task queries & lifecycle -------------------------------------------
+
+    def open_tasks(self, owner: str | None = None) -> list[Task]:
+        if self.store:
+            tasks = [Task.from_row(row) for row in self.store.open_tasks()]
+        else:
+            tasks = [task for task in self.tasks if task.status == "pending"]
         if owner:
             needle = owner.strip().lower()
             tasks = [task for task in tasks if task.owner.lower() == needle]
         return tasks
+
+    # Backwards-compatible alias.
+    def pending_tasks(self, owner: str | None = None) -> list[Task]:
+        return self.open_tasks(owner)
+
+    def add_manual_task(
+        self,
+        owner: str,
+        task: str,
+        due_label: str | None,
+        due_date: str | None,
+        discord_mention: str | None,
+    ) -> int:
+        now = _now_iso()
+        if self.store:
+            new_id = self.store.add_manual_task(owner, task, due_label, due_date, discord_mention, now)
+            self._reload_tasks()
+            return new_id
+        self._task_seq += 1
+        self.tasks.append(
+            Task(
+                id=self._task_seq,
+                source="manual",
+                meeting_id=None,
+                ordinal=None,
+                owner=owner,
+                task=task,
+                due_label=due_label,
+                due_date=due_date,
+                constraint=None,
+                discord_mention=discord_mention,
+                status="pending",
+                created_at=now,
+            )
+        )
+        return self._task_seq
+
+    def complete_task(self, task_id: int) -> bool:
+        return self._set_status(task_id, "done")
+
+    def _set_status(self, task_id: int, status: str) -> bool:
+        if self.store:
+            changed = self.store.set_task_status(task_id, status)
+            if changed:
+                self._reload_tasks()
+            return changed
+        return self._replace_task(task_id, status=status)
+
+    def remove_task(self, task_id: int) -> bool:
+        if self.store:
+            changed = self.store.remove_task(task_id)
+            if changed:
+                self._reload_tasks()
+            return changed
+        before = len(self.tasks)
+        self.tasks = [task for task in self.tasks if task.id != task_id]
+        return len(self.tasks) != before
+
+    def set_task_due(self, task_id: int, due_label: str | None, due_date: str | None) -> bool:
+        if self.store:
+            changed = self.store.update_task_due(task_id, due_label, due_date)
+            if changed:
+                self._reload_tasks()
+            return changed
+        return self._replace_task(task_id, due_label=due_label, due_date=due_date)
+
+    def _replace_task(self, task_id: int, **changes) -> bool:
+        for index, task in enumerate(self.tasks):
+            if task.id == task_id:
+                self.tasks[index] = replace(task, **changes)
+                return True
+        return False
 
     def search(self, keyword: str) -> list[MeetingAnalysis]:
         needle = keyword.lower().strip()

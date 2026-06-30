@@ -2,22 +2,32 @@ from __future__ import annotations
 
 import logging
 import random
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from .analyzer import TranscriptAnalyzer
+from .analyzer import TranscriptAnalyzer, _mention_for, _normalize_due
 from .config import Settings
+from .dates import anchor_due, today_in_tz
 from .fireflies import FirefliesClient, FirefliesRateLimitError
-from .formatters import format_action_items, format_meeting, format_summary_and_decisions, format_transcript, truncate_discord
+from .formatters import format_digest, format_meeting, format_open_tasks, format_summary_and_decisions, format_transcript, truncate_discord
 from .orchestrator import MeetingOpsOrchestrator
 from .runtime import RuntimeStore
 from .store import MeetingStore
 
 logger = logging.getLogger(__name__)
+
+# discord.py requires a concrete time at decoration; overridden from settings in setup_hook.
+_DEFAULT_DIGEST_TIME = time(hour=9, minute=30, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+
+def should_post_digest(weekday: int, days: frozenset[int]) -> bool:
+    """Whether the digest should post on this weekday (Mon=0 .. Sun=6)."""
+    return weekday in days
 
 
 def llm_status_line(settings: Settings) -> str:
@@ -96,8 +106,26 @@ class MeetingOpsBot(commands.Bot):
             logger.info("Automatic Fireflies polling enabled every ~%ss", base)
         else:
             logger.info("Automatic polling disabled (FIREFLIES_POLL_SECONDS=0); use /meeting sync")
+        if self.settings.daily_digest_enabled and self.settings.discord_channel_id:
+            self.daily_digest.change_interval(time=self.settings.digest_time_obj())
+            if not self.daily_digest.is_running():
+                self.daily_digest.start()
+            logger.info(
+                "Daily digest enabled at %s %s (days=%s)",
+                self.settings.daily_digest_time,
+                self.settings.daily_digest_tz,
+                sorted(self.settings.daily_digest_days),
+            )
+        else:
+            logger.info(
+                "Daily digest disabled (enabled=%s, channel_set=%s)",
+                self.settings.daily_digest_enabled,
+                self.settings.discord_channel_id is not None,
+            )
 
     async def close(self) -> None:
+        if self.daily_digest.is_running():
+            self.daily_digest.cancel()
         if self.http_session:
             await self.http_session.close()
         try:
@@ -105,6 +133,42 @@ class MeetingOpsBot(commands.Bot):
         except Exception:
             logger.exception("Error closing MeetingStore")
         await super().close()
+
+    def build_digest_text(self) -> str:
+        tasks = self.store.open_tasks()
+        return format_digest(tasks, today_in_tz(self.settings.daily_digest_tz))
+
+    async def post_daily_digest(self) -> bool:
+        """Post the digest to the configured channel (NOT the mutable command channel)."""
+        channel_id = self.settings.discord_channel_id
+        if not channel_id:
+            logger.warning("Daily digest skipped: DISCORD_CHANNEL_ID not set")
+            return False
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(channel_id)
+            except Exception:
+                channel = None
+        if channel and hasattr(channel, "send"):
+            await channel.send(truncate_discord(self.build_digest_text(), self.settings.discord_message_limit))
+            return True
+        logger.warning("Daily digest skipped: channel %s not reachable", channel_id)
+        return False
+
+    @tasks.loop(time=_DEFAULT_DIGEST_TIME)
+    async def daily_digest(self) -> None:
+        weekday = datetime.now(ZoneInfo(self.settings.daily_digest_tz)).weekday()
+        if not should_post_digest(weekday, self.settings.daily_digest_days):
+            return
+        try:
+            await self.post_daily_digest()
+        except Exception:
+            logger.exception("Daily digest post failed")
+
+    @daily_digest.before_loop
+    async def _before_daily_digest(self) -> None:
+        await self.wait_until_ready()
 
     async def notify_default_channel(self, message: str) -> bool:
         if not self.notification_channel_id:
@@ -233,17 +297,58 @@ def register_commands(bot: MeetingOpsBot) -> None:
 
     bot.tree.add_command(meeting)
 
-    @bot.tree.command(name="todos", description="Return all in-memory pending tasks, optionally filtered by owner")
+    @bot.tree.command(name="todos", description="Return all open tasks, optionally filtered by owner")
     @app_commands.describe(name="Optional owner name, equivalent to /todos mine <name>")
     async def todos(interaction: discord.Interaction, name: str | None = None):
         bot.notification_channel_id = interaction.channel_id
-        tasks = bot.store.pending_tasks(name)
-        heading = f"📌 Pending Tasks for {name}" if name else "📌 Pending Tasks"
-        await send_text(interaction, heading + "\n" + format_action_items(tasks))
+        tasks = bot.store.open_tasks(name)
+        heading = f"📌 Open Tasks for {name}" if name else "📌 Open Tasks"
+        await send_text(interaction, heading + "\n" + format_open_tasks(tasks))
 
-    @bot.tree.command(name="todos-mine", description="Return pending tasks assigned to a specific person")
+    @bot.tree.command(name="todos-mine", description="Return open tasks assigned to a specific person")
     @app_commands.describe(name="Owner name")
     async def todos_mine(interaction: discord.Interaction, name: str):
         bot.notification_channel_id = interaction.channel_id
-        tasks = bot.store.pending_tasks(name)
-        await send_text(interaction, f"📌 Pending Tasks for {name}\n" + format_action_items(tasks))
+        tasks = bot.store.open_tasks(name)
+        await send_text(interaction, f"📌 Open Tasks for {name}\n" + format_open_tasks(tasks))
+
+    task_group = app_commands.Group(name="task", description="Add, complete, reschedule, or remove tasks")
+
+    @task_group.command(name="add", description="Add a task manually")
+    @app_commands.describe(owner="Who owns this task", task="What needs to be done", due="Optional due date, e.g. Friday or kal")
+    async def task_add(interaction: discord.Interaction, owner: str, task: str, due: str | None = None):
+        bot.notification_channel_id = interaction.channel_id
+        label = _normalize_due(due) if due else "Not specified"
+        due_date = anchor_due(label, today_in_tz(bot.settings.daily_digest_tz))
+        mention = _mention_for(owner, bot.settings.discord_user_mapping)
+        new_id = bot.store.add_manual_task(owner, task.strip(), label, due_date, mention)
+        when = f" — by {label}" if label != "Not specified" else " — no deadline"
+        await send_text(interaction, f"✅ Added [#{new_id}] {task.strip()} for {owner}{when}", ephemeral=True)
+
+    @task_group.command(name="done", description="Mark a task complete")
+    @app_commands.describe(id="Task id shown in /todos")
+    async def task_done(interaction: discord.Interaction, id: int):
+        ok = bot.store.complete_task(id)
+        await send_text(interaction, f"✅ Marked [#{id}] done." if ok else f"⚠️ No task #{id}.", ephemeral=True)
+
+    @task_group.command(name="remove", description="Delete a task")
+    @app_commands.describe(id="Task id shown in /todos")
+    async def task_remove(interaction: discord.Interaction, id: int):
+        ok = bot.store.remove_task(id)
+        await send_text(interaction, f"🗑️ Removed [#{id}]." if ok else f"⚠️ No task #{id}.", ephemeral=True)
+
+    @task_group.command(name="due", description="Reschedule a task's due date")
+    @app_commands.describe(id="Task id shown in /todos", due="New due date, e.g. Monday or kal")
+    async def task_due(interaction: discord.Interaction, id: int, due: str):
+        label = _normalize_due(due)
+        due_date = anchor_due(label, today_in_tz(bot.settings.daily_digest_tz))
+        ok = bot.store.set_task_due(id, label, due_date)
+        await send_text(interaction, f"📅 [#{id}] now due {label}." if ok else f"⚠️ No task #{id}.", ephemeral=True)
+
+    bot.tree.add_command(task_group)
+
+    @bot.tree.command(name="digest", description="Post the open-task digest now")
+    async def digest_cmd(interaction: discord.Interaction):
+        bot.notification_channel_id = interaction.channel_id
+        text = format_digest(bot.store.open_tasks(), today_in_tz(bot.settings.daily_digest_tz))
+        await send_text(interaction, text)
