@@ -1,4 +1,4 @@
-import pytest
+﻿import pytest
 
 from meetingops_agent.analyzer import TranscriptAnalyzer, _parse_json_content
 from meetingops_agent.config import Settings
@@ -15,8 +15,8 @@ def _settings(**over):
 def _providers():
     return [
         LLMProvider("openai", "https://api.openai.com/v1", "sk-x", "gpt-4o"),
-        LLMProvider("deepseek", "https://nv/v1", "nv-x", "deepseek-ai/deepseek-v3_1", json_mode=False, disable_thinking=True),
-        LLMProvider("glm", "https://nv/v1", "nv-x", "zai-org/glm-4.5", json_mode=False),
+        LLMProvider("deepseek", "https://nv/v1", "nv-x", "deepseek-ai/deepseek-v4-pro", json_mode=False, disable_thinking=True),
+        LLMProvider("glm", "https://nv/v1", "nv-x", "z-ai/glm-5.2", json_mode=False),
     ]
 
 
@@ -41,7 +41,7 @@ def test_no_keys_means_no_providers():
 
 
 def test_fallbacks_are_ignored_without_a_fallback_key():
-    settings = _settings(openai_api_key="sk-x", fallback_models=("deepseek-ai/deepseek-v3_1",))
+    settings = _settings(openai_api_key="sk-x", fallback_models=("deepseek-ai/deepseek-v4-pro",))
     assert [p.name for p in settings.llm_providers()] == ["openai"]
 
 
@@ -49,10 +49,10 @@ def test_provider_chain_is_primary_then_fallbacks_in_order():
     settings = _settings(
         openai_api_key="sk-x",
         fallback_api_key="nvapi-x",
-        fallback_models=("deepseek-ai/deepseek-v3_1", "zai-org/glm-4.5"),
+        fallback_models=("deepseek-ai/deepseek-v4-pro", "z-ai/glm-5.2"),
     )
     providers = settings.llm_providers()
-    assert [p.model for p in providers] == ["gpt-4o", "deepseek-ai/deepseek-v3_1", "zai-org/glm-4.5"]
+    assert [p.model for p in providers] == ["gpt-4o", "deepseek-ai/deepseek-v4-pro", "z-ai/glm-5.2"]
     assert providers[0].json_mode is True and providers[0].disable_thinking is False
     # DeepSeek's reasoning mode must be switched off or it returns thoughts, not JSON.
     assert providers[1].disable_thinking is True
@@ -63,8 +63,8 @@ def test_provider_chain_is_primary_then_fallbacks_in_order():
 
 
 def test_fallbacks_work_without_a_primary_key():
-    settings = _settings(fallback_api_key="nvapi-x", fallback_models=("zai-org/glm-4.5",))
-    assert [p.name for p in settings.llm_providers()] == ["glm-4.5"]
+    settings = _settings(fallback_api_key="nvapi-x", fallback_models=("z-ai/glm-5.2",))
+    assert [p.name for p in settings.llm_providers()] == ["glm-5.2"]
 
 
 # --- the chain ----------------------------------------------------------------
@@ -133,12 +133,13 @@ def test_parse_json_content_rejects_non_objects():
 def test_status_line_names_the_fallback_chain():
     line = llm_status_line(
         _settings(openai_api_key="sk-x", fallback_api_key="nvapi-x",
-                  fallback_models=("deepseek-ai/deepseek-v3_1", "zai-org/glm-4.5"))
+                  fallback_models=("deepseek-ai/deepseek-v4-pro", "z-ai/glm-5.2"))
     )
     assert "ACTIVE (model=gpt-4o" in line
-    assert "fallbacks: deepseek-ai/deepseek-v3_1 -> zai-org/glm-4.5" in line
+    assert "fallbacks: deepseek-ai/deepseek-v4-pro -> z-ai/glm-5.2" in line
     assert "sk-x" not in line and "nvapi-x" not in line  # never log a key
 
 
 def test_status_line_degrades_without_any_key():
     assert "DEGRADED" in llm_status_line(_settings())
+
