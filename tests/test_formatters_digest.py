@@ -5,6 +5,7 @@ from meetingops_agent.formatters import (
     format_digest_messages,
     format_meeting_messages,
     format_open_tasks,
+    meeting_choices,
 )
 from meetingops_agent.models import ActionItem, MeetingAnalysis, Task
 
@@ -123,3 +124,27 @@ def test_open_tasks_group_by_owner_then_project_and_keep_ids():
 
 def test_open_tasks_empty():
     assert format_open_tasks([]) == ALL_CLEAR
+
+
+def test_meeting_choices_carry_date_open_count_and_owners():
+    analysis = _analysis([
+        _item("Aditya", "Fix the tunnel.", "Infrastructure"),
+        _item("Rushikesh", "Check DPD.", "NBFC Dashboard"),
+    ])
+    (label, description, meeting_id), = meeting_choices([analysis], {"m1": 2})
+    assert label == "Morning meet 7th"
+    assert description == "07/07/2026 · 2 open task(s) · 2 owner(s)"
+    assert meeting_id == "m1"
+
+
+def test_meeting_choices_respect_discord_option_length_caps():
+    analysis = _analysis([_item("Aditya", "x")], title="T" * 200)
+    (label, description, _), = meeting_choices([analysis])
+    assert len(label) <= 100 and label.endswith("…")
+    assert len(description) <= 100
+
+
+def test_meeting_choices_fall_back_to_total_when_no_counts_given():
+    analysis = _analysis([_item("Aditya", "x"), _item("Aditya", "y")])
+    (_, description, _), = meeting_choices([analysis])
+    assert "2 open task(s)" in description

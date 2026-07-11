@@ -67,6 +67,29 @@ def test_done_survives_resync(tmp_path):
     assert rt.open_tasks() == []
 
 
+def test_recent_analyses_are_newest_first_and_capped(tmp_path):
+    store = MeetingStore(str(tmp_path / "m.db"))
+    rt = RuntimeStore(store=store)
+    for meeting_id in ("m1", "m2", "m3", "m4", "m5", "m6"):
+        transcript, analysis = _fixture(meeting_id)
+        rt.save_analysis(transcript, analysis)
+
+    recent = rt.recent_analyses(5)
+    assert [a.meeting_id for a in recent] == ["m6", "m5", "m4", "m3", "m2"]
+    assert rt.get_analysis("m3").meeting_id == "m3"
+    assert rt.get_analysis("nope") is None
+    assert rt.open_task_counts()["m6"] == 1
+
+
+def test_recent_analyses_work_without_a_store():
+    rt = RuntimeStore()
+    for meeting_id in ("m1", "m2"):
+        transcript, analysis = _fixture(meeting_id)
+        rt.save_analysis(transcript, analysis)
+    assert [a.meeting_id for a in rt.recent_analyses(5)] == ["m2", "m1"]
+    assert rt.open_task_counts() == {"m1": 1, "m2": 1}
+
+
 def test_meetings_since_digest_starts_with_only_the_latest_meeting(tmp_path):
     """First run after deploy has no watermark: post the latest meeting, not the backlog."""
     store = MeetingStore(str(tmp_path / "m.db"))

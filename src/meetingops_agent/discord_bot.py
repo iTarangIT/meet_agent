@@ -20,6 +20,7 @@ from .formatters import (
     format_open_tasks,
     format_summary_and_decisions,
     format_transcript,
+    meeting_choices,
     truncate_discord,
 )
 from .orchestrator import MeetingOpsOrchestrator
@@ -32,9 +33,48 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DIGEST_TIME = time(hour=9, minute=30, tzinfo=ZoneInfo("Asia/Kolkata"))
 
 
+MEETING_PICKER_LIMIT = 5
+
+
 def should_post_digest(weekday: int, days: frozenset[int]) -> bool:
     """Whether the digest should post on this weekday (Mon=0 .. Sun=6)."""
     return weekday in days
+
+
+class MeetingPicker(discord.ui.View):
+    """Dropdown of the recent meetings; picking one posts its action items."""
+
+    def __init__(self, bot: "MeetingOpsBot", choices: list[tuple[str, str, str]]):
+        super().__init__(timeout=180)
+        self.bot = bot
+        select = discord.ui.Select(
+            placeholder="Pick a meeting to see its action items…",
+            options=[
+                discord.SelectOption(label=label, description=description, value=meeting_id)
+                for label, description, meeting_id in choices
+            ],
+        )
+        select.callback = self._on_pick
+        self.add_item(select)
+        self._select = select
+
+    async def _on_pick(self, interaction: discord.Interaction) -> None:
+        meeting_id = self._select.values[0]
+        analysis = self.bot.store.get_analysis(meeting_id)
+        if analysis is None:
+            await interaction.response.send_message(f"⚠️ Meeting {meeting_id} is no longer stored.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        limit = self.bot.settings.discord_message_limit
+        messages = [truncate_discord(m, limit) for m in format_meeting_messages(analysis, limit)]
+        # The picker is ephemeral, and follow-ups to it inherit that; send to the
+        # channel so the meeting's tasks are visible to the whole team.
+        channel = interaction.channel
+        for message in messages:
+            if channel and hasattr(channel, "send"):
+                await channel.send(message)
+            else:
+                await interaction.followup.send(message)
 
 
 def llm_status_line(settings: Settings) -> str:
@@ -250,20 +290,24 @@ def register_commands(bot: MeetingOpsBot) -> None:
 
     meeting = app_commands.Group(name="meeting", description="MeetingOps transcript commands")
 
-    @meeting.command(name="latest", description="Return the latest meeting's action items")
+    @meeting.command(name="latest", description="Pick one of the recent meetings to see its action items")
     async def latest(interaction: discord.Interaction):
         bot.notification_channel_id = interaction.channel_id
-        analysis = bot.store.latest
-        if analysis:
-            await interaction.response.defer()
-            await send_messages(
-                interaction,
-                format_meeting_messages(analysis, bot.settings.discord_message_limit),
+        analyses = bot.store.recent_analyses(MEETING_PICKER_LIMIT)
+        if not analyses:
+            hint = (
+                "\n\nLast sync status:\n" + bot._last_sync_failure
+                if bot._last_sync_failure
+                else " Fireflies may still be processing the transcript, or the next poll has not run yet."
             )
-        elif bot._last_sync_failure:
-            await send_text(interaction, "No meeting summaries in current runtime yet.\n\nLast sync status:\n" + bot._last_sync_failure)
-        else:
-            await send_text(interaction, "No meeting summaries in current runtime yet. Fireflies may still be processing the transcript, or the next poll has not run yet.")
+            await send_text(interaction, "No meetings stored yet." + hint)
+            return
+        choices = meeting_choices(analyses, bot.store.open_task_counts())
+        await interaction.response.send_message(
+            f"🗂️ Last {len(choices)} meeting(s) — pick one:",
+            view=MeetingPicker(bot, choices),
+            ephemeral=True,
+        )
 
     @meeting.command(name="summary", description="Return latest meeting summary and decisions")
     async def summary(interaction: discord.Interaction):

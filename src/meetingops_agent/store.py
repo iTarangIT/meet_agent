@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_analyses_created_at ON analyses(created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_meeting ON tasks(meeting_id);
 """
 
 # Columns added after the tasks table already shipped. CREATE TABLE IF NOT EXISTS
@@ -133,6 +136,28 @@ class MeetingStore:
             "SELECT payload FROM analyses ORDER BY created_at DESC, meeting_id DESC LIMIT 1"
         ).fetchone()
         return json.loads(row["payload"]) if row else None
+
+    def recent_analyses(self, limit: int = 5) -> list[dict[str, Any]]:
+        """The most recently processed meetings, newest first (drives the picker)."""
+        rows = self.conn.execute(
+            "SELECT payload FROM analyses ORDER BY created_at DESC, meeting_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def get_analysis(self, meeting_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT payload FROM analyses WHERE meeting_id = ?", (meeting_id,)
+        ).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def open_task_counts(self) -> dict[str, int]:
+        """Open task count per meeting, for the picker's descriptions."""
+        rows = self.conn.execute(
+            "SELECT meeting_id, COUNT(*) AS n FROM tasks "
+            "WHERE status = 'pending' AND meeting_id IS NOT NULL GROUP BY meeting_id"
+        ).fetchall()
+        return {row["meeting_id"]: row["n"] for row in rows}
 
     # --- meta ----------------------------------------------------------------
 

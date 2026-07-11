@@ -40,6 +40,29 @@ def format_digest_messages(analyses: list[MeetingAnalysis], limit: int = 1900) -
     return messages
 
 
+def meeting_choices(
+    analyses: list[MeetingAnalysis], open_counts: dict[str, int] | None = None
+) -> list[tuple[str, str, str]]:
+    """(label, description, meeting_id) per meeting, for the /meeting latest picker.
+
+    Discord caps a select option's label at 100 chars and its description at 100.
+    """
+    counts = open_counts or {}
+    choices: list[tuple[str, str, str]] = []
+    for analysis in analyses:
+        total = len(analysis.action_items)
+        open_count = counts.get(analysis.meeting_id, total)
+        owners = len({item.discordMention or item.owner for item in analysis.action_items})
+        detail = f"{_format_date_ddmmyyyy(analysis.date)} · {open_count} open task(s) · {owners} owner(s)"
+        choices.append((_cap(analysis.title or "Untitled meeting", 100), _cap(detail, 100), analysis.meeting_id))
+    return choices
+
+
+def _cap(text: str, limit: int) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def _group_items_by_owner(items: list[ActionItem]) -> list[tuple[str, list[ActionItem]]]:
     groups: dict[str, list[ActionItem]] = {}
     order: list[str] = []

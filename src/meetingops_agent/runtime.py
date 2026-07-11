@@ -147,6 +147,30 @@ class RuntimeStore:
     def latest(self) -> MeetingAnalysis | None:
         return self.analyses[-1] if self.analyses else None
 
+    def recent_analyses(self, limit: int = 5) -> list[MeetingAnalysis]:
+        """Most recently processed meetings, newest first (drives the /meeting picker)."""
+        if self.store:
+            return [MeetingAnalysis.from_dict(p) for p in self.store.recent_analyses(limit)]
+        return list(reversed(self.analyses))[:limit]
+
+    def get_analysis(self, meeting_id: str) -> MeetingAnalysis | None:
+        if self.store:
+            payload = self.store.get_analysis(meeting_id)
+            return MeetingAnalysis.from_dict(payload) if payload else None
+        for analysis in self.analyses:
+            if analysis.meeting_id == meeting_id:
+                return analysis
+        return None
+
+    def open_task_counts(self) -> dict[str, int]:
+        if self.store:
+            return self.store.open_task_counts()
+        counts: dict[str, int] = {}
+        for task in self.tasks:
+            if task.status == "pending" and task.meeting_id:
+                counts[task.meeting_id] = counts.get(task.meeting_id, 0) + 1
+        return counts
+
     # --- digest watermark ----------------------------------------------------
 
     def meetings_since_digest(self) -> list[MeetingAnalysis]:
