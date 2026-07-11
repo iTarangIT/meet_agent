@@ -10,6 +10,27 @@ CONFIDENCE_THRESHOLD = 0.85
 
 
 @dataclass(frozen=True)
+class LLMProvider:
+    """One OpenAI-compatible chat endpoint. The analyzer tries these in order."""
+
+    name: str
+    base_url: str
+    api_key: str
+    model: str
+    # OpenAI honours response_format={"type":"json_object"}; not every gateway does,
+    # so fallbacks ask for JSON in the prompt and are parsed leniently instead.
+    json_mode: bool = True
+    # DeepSeek's reasoning mode on NVIDIA NIM must be turned off explicitly, or the
+    # model returns its chain of thought instead of the JSON we asked for.
+    disable_thinking: bool = False
+
+    def extra_body(self) -> dict[str, Any]:
+        if self.disable_thinking:
+            return {"chat_template_kwargs": {"thinking": False}}
+        return {}
+
+
+@dataclass(frozen=True)
 class Transcript:
     id: str
     title: str

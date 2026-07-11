@@ -10,6 +10,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .dates import time_in_tz
+from .models import LLMProvider
 
 _WEEKDAY_NAMES = {
     "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
@@ -52,6 +53,12 @@ def _digest_days_env(name: str, default: frozenset[int]) -> frozenset[int]:
     return frozenset(days) if days else default
 
 
+def _csv_env(name: str) -> tuple[str, ...]:
+    """Parse a comma-separated env var into an ordered tuple (blank -> empty)."""
+    value = os.getenv(name) or ""
+    return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
 def _float_env(name: str, default: float) -> float:
     value = os.getenv(name)
     if value is None or value == "":
@@ -85,6 +92,11 @@ class Settings:
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o"
+    # Fallback LLMs, tried in order when the primary fails (quota, outage, 429).
+    # All are served OpenAI-compatibly from one gateway (NVIDIA NIM by default).
+    fallback_api_key: str | None = None
+    fallback_base_url: str = "https://integrate.api.nvidia.com/v1"
+    fallback_models: tuple[str, ...] = ()
     discord_message_limit: int = 1900
     # Discord user mapping: {"Owner Name": "discord_user_id"}
     discord_user_mapping: dict[str, str] = field(default_factory=dict)
@@ -100,6 +112,33 @@ class Settings:
 
     def digest_time_obj(self) -> time:
         return time_in_tz(self.daily_digest_time, self.daily_digest_tz)
+
+    def llm_providers(self) -> list[LLMProvider]:
+        """The primary LLM followed by its fallbacks, in the order they are tried."""
+        providers: list[LLMProvider] = []
+        if self.openai_api_key:
+            providers.append(
+                LLMProvider(
+                    name="openai",
+                    base_url=self.openai_base_url,
+                    api_key=self.openai_api_key,
+                    model=self.openai_model,
+                )
+            )
+        for model in self.fallback_models:
+            if not self.fallback_api_key:
+                break
+            providers.append(
+                LLMProvider(
+                    name=model.split("/")[-1],
+                    base_url=self.fallback_base_url,
+                    api_key=self.fallback_api_key,
+                    model=model,
+                    json_mode=False,  # the gateway may not honour response_format
+                    disable_thinking="deepseek" in model.lower(),
+                )
+            )
+        return providers
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = ".env") -> "Settings":
@@ -122,6 +161,9 @@ class Settings:
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o"),
+            fallback_api_key=os.getenv("FALLBACK_API_KEY") or None,
+            fallback_base_url=os.getenv("FALLBACK_BASE_URL", "https://integrate.api.nvidia.com/v1"),
+            fallback_models=_csv_env("FALLBACK_MODELS"),
             discord_message_limit=_int_env("DISCORD_MESSAGE_LIMIT", 1900) or 1900,
             discord_user_mapping=_json_env("DISCORD_USER_MAPPING", {}),
             database_path=os.getenv("DATABASE_PATH", "./data/meetingops.db"),

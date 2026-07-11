@@ -9,7 +9,7 @@ from typing import Any
 
 import aiohttp
 
-from .models import ActionItem, MeetingAnalysis, Transcript
+from .models import ActionItem, LLMProvider, MeetingAnalysis, Transcript
 
 logger = logging.getLogger(__name__)
 
@@ -67,22 +67,29 @@ class TranscriptAnalyzer:
         openai_base_url: str = "https://api.openai.com/v1",
         openai_model: str = "gpt-4o",
         discord_user_mapping: dict[str, str] | None = None,
+        providers: list[LLMProvider] | None = None,
     ):
         self.session = session
-        self.openai_api_key = openai_api_key
-        self.openai_base_url = openai_base_url.rstrip("/")
-        self.openai_model = openai_model
         self.discord_user_mapping = discord_user_mapping or {}
+        if providers is not None:
+            self.providers = providers
+        elif openai_api_key:
+            self.providers = [
+                LLMProvider(name="openai", base_url=openai_base_url, api_key=openai_api_key, model=openai_model)
+            ]
+        else:
+            self.providers = []
 
     async def analyze(self, transcript: Transcript) -> MeetingAnalysis:
-        if self.openai_api_key and self.session:
+        if self.providers and self.session:
             try:
                 return await self._analyze_with_llm(transcript)
             except Exception as exc:
-                # Deterministic fallback keeps polling alive if the LLM provider fails.
+                # Every provider failed. The regex heuristics are far weaker, but a
+                # degraded post beats a missed meeting — polling must never stop.
                 logger.warning(
-                    "LLM extraction failed for meeting %s; falling back to heuristics: %s",
-                    transcript.id, exc,
+                    "All %d LLM provider(s) failed for meeting %s; falling back to heuristics: %s",
+                    len(self.providers), transcript.id, exc,
                 )
         return self._analyze_heuristically(transcript)
 
@@ -141,7 +148,7 @@ HARD LIMITS — the only things you may never do:
   - Never output a Discord mention that is not in discordUserMapping (null if the owner is unmapped).
   - Never emit a vacuous task ("do the work", "handle it") — if you cannot say what is to be done, omit it.
 
-Return strict JSON only, with keys: meetingSummary, decisions, blockers, actionItems.
+OUTPUT FORMAT: Return ONE raw JSON object and nothing else — no prose before or after it, no ```json fences, no explanation of your reasoning. Keys: meetingSummary, decisions, blockers, actionItems.
   meetingSummary: 3-8 English bullets covering what the meeting was about.
   decisions:      explicit agreements/decisions made.
   blockers:       explicit blockers, risks, or things being waited on.
@@ -153,22 +160,41 @@ Return strict JSON only, with keys: meetingSummary, decisions, blockers, actionI
         return self._analysis_from_parsed(transcript, parsed)
 
     async def _chat_json(self, system: str, user: str) -> dict[str, Any]:
-        headers = {"Authorization": f"Bearer {self.openai_api_key}", "Content-Type": "application/json"}
-        payload = {
-            "model": self.openai_model,
+        """Ask each provider in turn; the first one that answers with JSON wins."""
+        errors: list[str] = []
+        for provider in self.providers:
+            try:
+                parsed = await self._call_provider(provider, system, user)
+            except Exception as exc:
+                errors.append(f"{provider.name}: {type(exc).__name__}: {exc}")
+                logger.warning("LLM provider %s failed, trying the next: %s", provider.name, exc)
+                continue
+            if errors:
+                logger.info("LLM provider %s succeeded after %d failure(s)", provider.name, len(errors))
+            return parsed
+        raise RuntimeError("all LLM providers failed — " + " | ".join(errors))
+
+    async def _call_provider(self, provider: LLMProvider, system: str, user: str) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
+        payload: dict[str, Any] = {
+            "model": provider.model,
             "temperature": 0,
-            "response_format": {"type": "json_object"},
+            "max_tokens": 16384,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }
-        async with self.session.post(f"{self.openai_base_url}/chat/completions", json=payload, headers=headers) as resp:
+        if provider.json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        payload.update(provider.extra_body())
+        url = provider.base_url.rstrip("/") + "/chat/completions"
+        async with self.session.post(url, json=payload, headers=headers) as resp:
             text = await resp.text()
             if resp.status >= 400:
-                raise RuntimeError(f"LLM HTTP {resp.status}: {text[:500]}")
+                raise RuntimeError(f"HTTP {resp.status}: {text[:300]}")
             data = json.loads(text)
-        return json.loads(data["choices"][0]["message"]["content"])
+        return _parse_json_content(data["choices"][0]["message"]["content"])
 
     async def _ensure_english(self, parsed: dict[str, Any], meeting_id: str) -> dict[str, Any]:
         """Translate the result if the model answered in Devanagari anyway.
@@ -701,6 +727,26 @@ def _analysis_flags(participants: list[str], actions: list[ActionItem], mapping:
         if flag not in flags:
             flags.append(flag)
     return flags
+
+
+def _parse_json_content(content: str) -> dict[str, Any]:
+    """Parse a chat completion into a dict.
+
+    Only OpenAI is asked for strict JSON mode; the fallback gateways may wrap the
+    object in ```json fences or a sentence of preamble, so fall back to slicing out
+    the outermost braces before giving up.
+    """
+    text = (content or "").strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise ValueError(f"no JSON object in response: {text[:200]}") from None
+        parsed = json.loads(text[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected a JSON object, got {type(parsed).__name__}")
+    return parsed
 
 
 def _optional_text(value: Any) -> str | None:

@@ -78,9 +78,15 @@ class MeetingPicker(discord.ui.View):
 
 
 def llm_status_line(settings: Settings) -> str:
-    if settings.openai_api_key:
-        return f"LLM extraction: ACTIVE (model={settings.openai_model}, base={settings.openai_base_url})"
-    return "LLM extraction: DEGRADED — heuristic-only (OPENAI_API_KEY not set)"
+    providers = settings.llm_providers()
+    if not providers:
+        return "LLM extraction: DEGRADED — heuristic-only (no API key set)"
+    primary = providers[0]
+    line = f"LLM extraction: ACTIVE (model={primary.model}, base={primary.base_url})"
+    fallbacks = [p.model for p in providers[1:]]
+    if fallbacks:
+        line += f" | fallbacks: {' -> '.join(fallbacks)}"
+    return line
 
 
 async def run_sync(orchestrator) -> str:
@@ -124,11 +130,9 @@ class MeetingOpsBot(commands.Bot):
             retry_base_seconds=self.settings.fireflies_retry_base_seconds,
         )
         analyzer = TranscriptAnalyzer(
-            self.http_session,
-            self.settings.openai_api_key,
-            self.settings.openai_base_url,
-            self.settings.openai_model,
-            self.settings.discord_user_mapping,
+            session=self.http_session,
+            discord_user_mapping=self.settings.discord_user_mapping,
+            providers=self.settings.llm_providers(),
         )
         self.orchestrator = MeetingOpsOrchestrator(
             fireflies=fireflies,
