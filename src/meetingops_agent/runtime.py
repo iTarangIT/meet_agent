@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from .dates import anchor_due, parse_base_date
 from .models import MeetingAnalysis, Task, Transcript
@@ -15,6 +15,11 @@ LAST_DIGEST_KEY = "last_digest_at"
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def _recency_key(analysis: MeetingAnalysis) -> tuple[date, str]:
+    """Sort key for 'most recent meeting'. Undated meetings sort oldest."""
+    return (parse_base_date(analysis.date) or date.min, analysis.meeting_id)
 
 
 def _rows_for_analysis(analysis: MeetingAnalysis) -> list[dict]:
@@ -148,10 +153,17 @@ class RuntimeStore:
         return self.analyses[-1] if self.analyses else None
 
     def recent_analyses(self, limit: int = 5) -> list[MeetingAnalysis]:
-        """Most recently processed meetings, newest first (drives the /meeting picker)."""
+        """Meetings newest-first by *meeting date*, not by when we processed them.
+
+        A backfill processes many meetings within seconds, so processing order says
+        nothing about recency; the user picks a meeting by when it happened.
+        """
         if self.store:
-            return [MeetingAnalysis.from_dict(p) for p in self.store.recent_analyses(limit)]
-        return list(reversed(self.analyses))[:limit]
+            analyses = [MeetingAnalysis.from_dict(p) for p in self.store.all_analyses()]
+        else:
+            analyses = list(self.analyses)
+        analyses.sort(key=_recency_key, reverse=True)
+        return analyses[:limit]
 
     def get_analysis(self, meeting_id: str) -> MeetingAnalysis | None:
         if self.store:

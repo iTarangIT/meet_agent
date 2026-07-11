@@ -21,6 +21,7 @@ STOPWORDS = {
     "hai", "hain", "karna", "karega", "karegi", "karenge", "tak", "kal", "aaj", "team",
 }
 AMBIGUOUS_TASKS = {"this", "it", "that", "this task", "it done", "this one", "the task", "ye", "yeh", "isko", "is task", "ye task"}
+DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 SPECULATIVE_MARKERS = re.compile(
     r"\b(maybe|might|could|should|probably|possibly|i think|we think|consider|idea|brainstorm|someone should|who can|"
     r"shayad|shaayad|ho sakta|karna chahiye|koi\s+kar|kaun\s+karega|kaun\s+kar sakta|soch sakte|try kar sakte)\b",
@@ -110,9 +111,9 @@ class TranscriptAnalyzer:
         system = """
 You are a meeting intelligence extractor for a small engineering team. Your job is to produce the COMPLETE work-list for every person in the meeting. Completeness is the goal: if a piece of work was discussed and someone is expected to do it, it MUST appear as an action item.
 
-LANGUAGE IN: The transcript may be English, Hinglish (Roman-script Hindi mixed with English), or Devanagari Hindi. Transcription is often noisy, garbled, and full of filler ("Okay okay", "Correct correct", "Hello"). Read through the noise and recover the intent.
+RULE ZERO — THE OUTPUT IS ALWAYS ENGLISH. Every string you emit — task, project, owner, summary, decision, blocker — MUST be in English, in Latin script. This holds even when the transcript is 100% Hindi or Devanagari: you translate, you do not echo. Owner names are transliterated ("अपूर्व गुप्ता" -> "Apoorv Gupta", "आदित्य टाइल" -> "Aditya Tile", "रूशिकेश कासव" -> "Rushikesh Kasav") — a Devanagari owner name is a bug, because it cannot be matched to a Discord user. NOT ONE Devanagari character may appear anywhere in your output.
 
-LANGUAGE OUT — STRICT: Write EVERY output value in natural English. Transliterate names to Latin script ("ऋषिकेश" -> "Rushikesh"). Never output Hindi/Hinglish in a task.
+LANGUAGE IN: The transcript may be English, Hinglish (Roman-script Hindi mixed with English), or Devanagari Hindi. Transcription is often noisy, garbled, and full of filler ("Okay okay", "Correct correct", "Hello"). Read through the noise and recover the intent.
 
 HOW TO BUILD ACTION ITEMS
 
@@ -147,6 +148,11 @@ Return strict JSON only, with keys: meetingSummary, decisions, blockers, actionI
   actionItems:    the complete per-person work-list, as described above. A busy 30-minute
                   standup typically yields 25-50 items. Do not summarise or truncate it.
 """.strip()
+        parsed = await self._chat_json(system, json.dumps(prompt, ensure_ascii=False))
+        parsed = await self._ensure_english(parsed, transcript.id)
+        return self._analysis_from_parsed(transcript, parsed)
+
+    async def _chat_json(self, system: str, user: str) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {self.openai_api_key}", "Content-Type": "application/json"}
         payload = {
             "model": self.openai_model,
@@ -154,7 +160,7 @@ Return strict JSON only, with keys: meetingSummary, decisions, blockers, actionI
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+                {"role": "user", "content": user},
             ],
         }
         async with self.session.post(f"{self.openai_base_url}/chat/completions", json=payload, headers=headers) as resp:
@@ -162,8 +168,33 @@ Return strict JSON only, with keys: meetingSummary, decisions, blockers, actionI
             if resp.status >= 400:
                 raise RuntimeError(f"LLM HTTP {resp.status}: {text[:500]}")
             data = json.loads(text)
-        parsed = json.loads(data["choices"][0]["message"]["content"])
-        return self._analysis_from_parsed(transcript, parsed)
+        return json.loads(data["choices"][0]["message"]["content"])
+
+    async def _ensure_english(self, parsed: dict[str, Any], meeting_id: str) -> dict[str, Any]:
+        """Translate the result if the model answered in Devanagari anyway.
+
+        A Hindi-heavy transcript makes the model reply in Hindi no matter how the
+        prompt is worded, which also breaks @mentions (an owner like "आदित्य टाइल"
+        matches nothing in discord_user_mapping). Enforce it in code, not just in
+        the prompt: one extra call, and only on the meetings that need it.
+        """
+        blob = json.dumps(parsed, ensure_ascii=False)
+        if not DEVANAGARI.search(blob):
+            return parsed
+        logger.info("Devanagari in LLM output for meeting %s; running a translation pass", meeting_id)
+        system = (
+            "Translate every string value in this JSON into natural English. "
+            "Transliterate people's names to Latin script (अपूर्व गुप्ता -> Apoorv Gupta, "
+            "आदित्य टाइल -> Aditya Tile, रूशिकेश कासव -> Rushikesh Kasav). "
+            "Keep the JSON structure, keys, and array order EXACTLY as given. "
+            "Return only the translated JSON — no Devanagari may remain in any value."
+        )
+        try:
+            translated = await self._chat_json(system, blob)
+        except Exception as exc:
+            logger.warning("Translation pass failed for meeting %s: %s", meeting_id, exc)
+            return parsed
+        return translated if isinstance(translated, dict) and translated.get("actionItems") else parsed
 
     def _analysis_from_parsed(self, transcript: Transcript, parsed: dict[str, Any]) -> MeetingAnalysis:
         """Build the analysis from the LLM's JSON.

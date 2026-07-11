@@ -137,14 +137,6 @@ class MeetingStore:
         ).fetchone()
         return json.loads(row["payload"]) if row else None
 
-    def recent_analyses(self, limit: int = 5) -> list[dict[str, Any]]:
-        """The most recently processed meetings, newest first (drives the picker)."""
-        rows = self.conn.execute(
-            "SELECT payload FROM analyses ORDER BY created_at DESC, meeting_id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [json.loads(row["payload"]) for row in rows]
-
     def get_analysis(self, meeting_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT payload FROM analyses WHERE meeting_id = ?", (meeting_id,)

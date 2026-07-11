@@ -3,13 +3,13 @@ from meetingops_agent.runtime import RuntimeStore
 from meetingops_agent.store import MeetingStore
 
 
-def _fixture(meeting_id="m1"):
+def _fixture(meeting_id="m1", meeting_date="2026-06-19 11:20 UTC"):
     transcript = Transcript(
-        id=meeting_id, title="Sync", date="2026-06-19 11:20 UTC",
+        id=meeting_id, title="Sync", date=meeting_date,
         participants=["Aditya"], text="Aditya will build the API by Friday.",
     )
     analysis = MeetingAnalysis(
-        meeting_id=meeting_id, title="Sync", date="2026-06-19 11:20 UTC", participants=["Aditya"],
+        meeting_id=meeting_id, title="Sync", date=meeting_date, participants=["Aditya"],
         summary=["Discussed the API"],
         action_items=[
             ActionItem("Aditya", "Build the API", "Friday", meeting_id, 0.95,
@@ -67,24 +67,32 @@ def test_done_survives_resync(tmp_path):
     assert rt.open_tasks() == []
 
 
-def test_recent_analyses_are_newest_first_and_capped(tmp_path):
+def test_recent_analyses_sort_by_meeting_date_not_processing_order(tmp_path):
+    """A backfill processes every meeting at once, so created_at says nothing
+    about recency — the picker must order by when the meeting actually happened."""
     store = MeetingStore(str(tmp_path / "m.db"))
     rt = RuntimeStore(store=store)
-    for meeting_id in ("m1", "m2", "m3", "m4", "m5", "m6"):
-        transcript, analysis = _fixture(meeting_id)
+    # Saved oldest-processed first, but deliberately out of date order.
+    for meeting_id, meeting_date in (
+        ("m1", "2026-07-04 09:00 UTC"),
+        ("m2", "2026-07-06 09:00 UTC"),
+        ("m3", "2026-07-05 09:00 UTC"),
+        ("m4", None),  # undated -> sorts last
+    ):
+        transcript, analysis = _fixture(meeting_id, meeting_date)
         rt.save_analysis(transcript, analysis)
 
-    recent = rt.recent_analyses(5)
-    assert [a.meeting_id for a in recent] == ["m6", "m5", "m4", "m3", "m2"]
+    assert [a.meeting_id for a in rt.recent_analyses(3)] == ["m2", "m3", "m1"]
+    assert [a.meeting_id for a in rt.recent_analyses(5)][-1] == "m4"
     assert rt.get_analysis("m3").meeting_id == "m3"
     assert rt.get_analysis("nope") is None
-    assert rt.open_task_counts()["m6"] == 1
+    assert rt.open_task_counts()["m2"] == 1
 
 
 def test_recent_analyses_work_without_a_store():
     rt = RuntimeStore()
-    for meeting_id in ("m1", "m2"):
-        transcript, analysis = _fixture(meeting_id)
+    for meeting_id, meeting_date in (("m1", "2026-07-04 09:00 UTC"), ("m2", "2026-07-06 09:00 UTC")):
+        transcript, analysis = _fixture(meeting_id, meeting_date)
         rt.save_analysis(transcript, analysis)
     assert [a.meeting_id for a in rt.recent_analyses(5)] == ["m2", "m1"]
     assert rt.open_task_counts() == {"m1": 1, "m2": 1}
