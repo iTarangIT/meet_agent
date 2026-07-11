@@ -38,9 +38,20 @@ CREATE TABLE IF NOT EXISTS tasks (
     discord_mention TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT,
+    project TEXT,
     UNIQUE(meeting_id, ordinal)
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 """
+
+# Columns added after the tasks table already shipped. CREATE TABLE IF NOT EXISTS
+# cannot add a column to an existing table, so they need a real ALTER.
+_TASK_COLUMN_MIGRATIONS = {
+    "project": "ALTER TABLE tasks ADD COLUMN project TEXT",
+}
 
 
 class MeetingStore:
@@ -50,7 +61,15 @@ class MeetingStore:
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        self._migrate_task_columns()
         self.conn.commit()
+
+    def _migrate_task_columns(self) -> None:
+        existing = {row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")}
+        for column, statement in _TASK_COLUMN_MIGRATIONS.items():
+            if column not in existing:
+                self.conn.execute(statement)
+                logger.info("Migrated tasks table: added column %s", column)
 
     def upsert_meeting(self, meeting_id: str, title: str, processed_at: str, posted: bool) -> None:
         self.conn.execute(
@@ -101,6 +120,34 @@ class MeetingStore:
         ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
+    def analyses_since(self, created_after: str) -> list[dict[str, Any]]:
+        """Analyses stored strictly after `created_after`, oldest first."""
+        rows = self.conn.execute(
+            "SELECT payload FROM analyses WHERE created_at > ? ORDER BY created_at, meeting_id",
+            (created_after,),
+        ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def latest_analysis(self) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT payload FROM analyses ORDER BY created_at DESC, meeting_id DESC LIMIT 1"
+        ).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    # --- meta ----------------------------------------------------------------
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
+
     def all_transcripts(self) -> dict[str, dict[str, Any]]:
         rows = self.conn.execute("SELECT meeting_id, payload FROM transcripts").fetchall()
         return {row["meeting_id"]: json.loads(row["payload"]) for row in rows}
@@ -116,9 +163,9 @@ class MeetingStore:
         self.conn.executemany(
             "INSERT OR IGNORE INTO tasks "
             "(source, meeting_id, ordinal, owner, task, due_label, due_date, "
-            "constraint_text, discord_mention, status, created_at) VALUES "
+            "constraint_text, discord_mention, status, created_at, project) VALUES "
             "(:source, :meeting_id, :ordinal, :owner, :task, :due_label, :due_date, "
-            ":constraint_text, :discord_mention, :status, :created_at)",
+            ":constraint_text, :discord_mention, :status, :created_at, :project)",
             rows,
         )
         self.conn.commit()

@@ -14,7 +14,14 @@ from .analyzer import TranscriptAnalyzer, _mention_for, _normalize_due
 from .config import Settings
 from .dates import anchor_due, today_in_tz
 from .fireflies import FirefliesClient, FirefliesRateLimitError
-from .formatters import format_digest, format_meeting, format_open_tasks, format_summary_and_decisions, format_transcript, truncate_discord
+from .formatters import (
+    format_digest_messages,
+    format_meeting_messages,
+    format_open_tasks,
+    format_summary_and_decisions,
+    format_transcript,
+    truncate_discord,
+)
 from .orchestrator import MeetingOpsOrchestrator
 from .runtime import RuntimeStore
 from .store import MeetingStore
@@ -134,9 +141,11 @@ class MeetingOpsBot(commands.Bot):
             logger.exception("Error closing MeetingStore")
         await super().close()
 
-    def build_digest_text(self) -> str:
-        tasks = self.store.open_tasks()
-        return format_digest(tasks, today_in_tz(self.settings.daily_digest_tz))
+    def build_digest_messages(self) -> list[str]:
+        """The morning post: action items of every meeting since the last digest."""
+        return format_digest_messages(
+            self.store.meetings_since_digest(), self.settings.discord_message_limit
+        )
 
     async def post_daily_digest(self) -> bool:
         """Post the digest to the configured channel (NOT the mutable command channel)."""
@@ -150,11 +159,17 @@ class MeetingOpsBot(commands.Bot):
                 channel = await self.fetch_channel(channel_id)
             except Exception:
                 channel = None
-        if channel and hasattr(channel, "send"):
-            await channel.send(truncate_discord(self.build_digest_text(), self.settings.discord_message_limit))
-            return True
-        logger.warning("Daily digest skipped: channel %s not reachable", channel_id)
-        return False
+        if not (channel and hasattr(channel, "send")):
+            logger.warning("Daily digest skipped: channel %s not reachable", channel_id)
+            return False
+        messages = self.build_digest_messages()
+        for message in messages:
+            await channel.send(truncate_discord(message, self.settings.discord_message_limit))
+        # Advance the watermark only after a real digest lands, so tomorrow's post
+        # starts from here. (/digest previews without advancing it.)
+        self.store.mark_digest_posted()
+        logger.info("Daily digest posted (%d message(s))", len(messages))
+        return True
 
     @tasks.loop(time=_DEFAULT_DIGEST_TIME)
     async def daily_digest(self) -> None:
@@ -223,6 +238,11 @@ def register_commands(bot: MeetingOpsBot) -> None:
         else:
             await interaction.response.send_message(text, ephemeral=ephemeral)
 
+    async def send_messages(interaction: discord.Interaction, messages: list[str]) -> None:
+        """Send a multi-message block: first as the reply, the rest as follow-ups."""
+        for message in messages:
+            await send_text(interaction, message)
+
     @bot.tree.error
     async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         original = getattr(error, "original", error)
@@ -230,12 +250,16 @@ def register_commands(bot: MeetingOpsBot) -> None:
 
     meeting = app_commands.Group(name="meeting", description="MeetingOps transcript commands")
 
-    @meeting.command(name="latest", description="Return latest meeting summary")
+    @meeting.command(name="latest", description="Return the latest meeting's action items")
     async def latest(interaction: discord.Interaction):
         bot.notification_channel_id = interaction.channel_id
         analysis = bot.store.latest
         if analysis:
-            await send_text(interaction, format_meeting(analysis))
+            await interaction.response.defer()
+            await send_messages(
+                interaction,
+                format_meeting_messages(analysis, bot.settings.discord_message_limit),
+            )
         elif bot._last_sync_failure:
             await send_text(interaction, "No meeting summaries in current runtime yet.\n\nLast sync status:\n" + bot._last_sync_failure)
         else:
@@ -347,8 +371,9 @@ def register_commands(bot: MeetingOpsBot) -> None:
 
     bot.tree.add_command(task_group)
 
-    @bot.tree.command(name="digest", description="Post the open-task digest now")
+    @bot.tree.command(name="digest", description="Preview the morning task post now")
     async def digest_cmd(interaction: discord.Interaction):
         bot.notification_channel_id = interaction.channel_id
-        text = format_digest(bot.store.open_tasks(), today_in_tz(bot.settings.daily_digest_tz))
-        await send_text(interaction, text)
+        await interaction.response.defer()
+        # A preview: it does not advance the digest watermark.
+        await send_messages(interaction, bot.build_digest_messages())

@@ -67,6 +67,33 @@ def test_done_survives_resync(tmp_path):
     assert rt.open_tasks() == []
 
 
+def test_meetings_since_digest_starts_with_only_the_latest_meeting(tmp_path):
+    """First run after deploy has no watermark: post the latest meeting, not the backlog."""
+    store = MeetingStore(str(tmp_path / "m.db"))
+    rt = RuntimeStore(store=store)
+    for meeting_id in ("m1", "m2", "m3"):
+        transcript, analysis = _fixture(meeting_id)
+        rt.save_analysis(transcript, analysis)
+
+    assert [a.meeting_id for a in rt.meetings_since_digest()] == ["m3"]
+
+
+def test_meetings_since_digest_returns_everything_after_the_watermark(tmp_path):
+    store = MeetingStore(str(tmp_path / "m.db"))
+    rt = RuntimeStore(store=store)
+    transcript, analysis = _fixture("m1")
+    rt.save_analysis(transcript, analysis)
+
+    rt.mark_digest_posted()  # this morning's digest went out
+    assert rt.meetings_since_digest() == []  # nothing new yet
+
+    for meeting_id in ("m2", "m3"):  # a morning standup and an evening call
+        transcript, analysis = _fixture(meeting_id)
+        rt.save_analysis(transcript, analysis)
+
+    assert [a.meeting_id for a in rt.meetings_since_digest()] == ["m2", "m3"]
+
+
 def test_manual_task_lifecycle_storeless():
     rt = RuntimeStore()
     tid = rt.add_manual_task("Priya", "Call vendor", "Friday", "2026-06-26", "<@222>")

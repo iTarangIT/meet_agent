@@ -7,7 +7,7 @@ from typing import Any
 
 from .analyzer import TranscriptAnalyzer
 from .fireflies import FirefliesClient, FirefliesRateLimitError
-from .formatters import format_meeting, truncate_discord
+from .formatters import format_meeting_messages, truncate_discord
 from .models import MeetingAnalysis
 from .runtime import RuntimeStore
 
@@ -32,11 +32,18 @@ class MeetingOpsOrchestrator:
         self.transcript_limit = transcript_limit
 
     async def _post(self, analysis: MeetingAnalysis) -> bool:
-        message = truncate_discord(format_meeting(analysis), self.message_limit)
-        delivered = await _maybe_await(self.notify(message))
-        if delivered is False:
-            logger.warning("Meeting %s not delivered (no channel?); will retry", analysis.meeting_id)
-            return False
+        """Post a meeting as a run of messages (header, then one per owner).
+
+        If the first message cannot be delivered the meeting stays unposted and
+        is retried next poll; a mid-run failure is not retried, since re-posting
+        would duplicate the messages that already landed.
+        """
+        messages = format_meeting_messages(analysis, self.message_limit)
+        for index, message in enumerate(messages):
+            delivered = await _maybe_await(self.notify(truncate_discord(message, self.message_limit)))
+            if delivered is False and index == 0:
+                logger.warning("Meeting %s not delivered (no channel?); will retry", analysis.meeting_id)
+                return False
         self.store.mark_posted(analysis.meeting_id)
         return True
 

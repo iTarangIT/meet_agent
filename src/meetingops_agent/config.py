@@ -84,7 +84,7 @@ class Settings:
     fireflies_api_url: str = "https://api.fireflies.ai/graphql"
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-4o"
     discord_message_limit: int = 1900
     # Discord user mapping: {"Owner Name": "discord_user_id"}
     discord_user_mapping: dict[str, str] = field(default_factory=dict)
@@ -121,7 +121,7 @@ class Settings:
             fireflies_api_url=os.getenv("FIREFLIES_API_URL", "https://api.fireflies.ai/graphql"),
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
             openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-            openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+            openai_model=os.getenv("OPENAI_MODEL", "gpt-4o"),
             discord_message_limit=_int_env("DISCORD_MESSAGE_LIMIT", 1900) or 1900,
             discord_user_mapping=_json_env("DISCORD_USER_MAPPING", {}),
             database_path=os.getenv("DATABASE_PATH", "./data/meetingops.db"),

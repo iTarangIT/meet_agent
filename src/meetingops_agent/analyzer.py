@@ -64,7 +64,7 @@ class TranscriptAnalyzer:
         session: aiohttp.ClientSession | None = None,
         openai_api_key: str | None = None,
         openai_base_url: str = "https://api.openai.com/v1",
-        openai_model: str = "gpt-4o-mini",
+        openai_model: str = "gpt-4o",
         discord_user_mapping: dict[str, str] | None = None,
     ):
         self.session = session
@@ -99,47 +99,53 @@ class TranscriptAnalyzer:
                 "blockers": ["string"],
                 "actionItems": [
                     {
-                        "owner": "string",
+                        "owner": "participant name in Latin script",
                         "discordMention": "<@discordId> or null",
-                        "task": "string",
-                        "dueDate": "explicit due date or null",
-                        "constraint": "explicit dependency/condition in English or null",
-                        "confidence": "number >= 0.85 only",
-                        "evidence": "exact transcript sentence",
+                        "project": "workstream this task belongs to, or null",
+                        "task": "one atomic action, imperative English",
                     }
                 ],
             },
         }
         system = """
-You are a production meeting intelligence extractor. Accuracy matters more than completeness — never invent anything.
+You are a meeting intelligence extractor for a small engineering team. Your job is to produce the COMPLETE work-list for every person in the meeting. Completeness is the goal: if a piece of work was discussed and someone is expected to do it, it MUST appear as an action item.
 
-LANGUAGE IN: The transcript may be English, Hinglish (Roman-script Hindi mixed with English), or Hindi written in Devanagari script (e.g. "अदिति कल तक रिपोर्ट भेजेगी"). Understand all three.
+LANGUAGE IN: The transcript may be English, Hinglish (Roman-script Hindi mixed with English), or Devanagari Hindi. Transcription is often noisy, garbled, and full of filler ("Okay okay", "Correct correct", "Hello"). Read through the noise and recover the intent.
 
-LANGUAGE OUT — STRICT: Write EVERY output value in English, whatever the transcript's language or script. Translate Hindi/Hinglish to natural English for meetingSummary, decisions, blockers, task, and constraint. Transliterate people's names to Latin script (e.g. "अदिति"->"Aditi", "ऋषिकेश"->"Rushikesh"). The ONE exception is `evidence`: copy it EXACTLY from the transcript, verbatim, in its original language and script — do NOT translate or edit the evidence field.
+LANGUAGE OUT — STRICT: Write EVERY output value in natural English. Transliterate names to Latin script ("ऋषिकेश" -> "Rushikesh"). Never output Hindi/Hinglish in a task.
 
-Understand Hindi/Hinglish/Devanagari assignment phrasing, e.g.:
-  "Aditya kal tak API integrate karega"  -> owner Aditya, task "Integrate the API", due "Tomorrow"
-  "Priya ko dealer data prepare karna hai" -> owner Priya, task "Prepare the dealer data"
-  "अदिति कल तक रिपोर्ट भेजेगी"              -> owner Aditi, task "Send the report", due "Tomorrow"
-  self-commitments like "main karunga" / "मैं करूँगा" when the speaker is known.
+HOW TO BUILD ACTION ITEMS
 
-Normalize due dates to English: kal/कल=Tomorrow, aaj/आज=Today, parso/परसों=Day after tomorrow, is hafte=This week, agle hafte=Next week, somvar/सोमवार=Monday, mangalvar/मंगलवार=Tuesday, budhvar/बुधवार=Wednesday, guruvaar/गुरुवार=Thursday, shukravaar/शुक्रवार=Friday, shanivar/शनिवार=Saturday, ravivar/रविवार=Sunday.
+1. INTERPRET, don't quote. Rewrite what was said into a clear, self-contained instruction. The speaker rambles; you write the crisp version. You are NOT limited to sentences that were literally spoken.
 
-NEVER invent tasks, owners, deadlines, constraints, decisions, blockers, or Discord IDs. If something is not explicitly stated, omit it (null).
+2. DECOMPOSE compound instructions into atomic bullets. One rambling remark usually becomes several items. Example:
+   "Charging cycles go consider Karo with 50 SoC increase low per Ah Johe charging cyclica extra pole at 100 capacity and age trend"
+   ->  "Consider only charging cycles with an SOC increase of at least 50%."
+       "Calculate AH for each valid charging cycle."
+       "Extrapolate the calculated AH to estimate 100% battery capacity."
+       "Display the AH trend based on the calculated battery capacity."
 
-Return strict JSON only with keys: meetingSummary, decisions, blockers, actionItems.
-  meetingSummary: 3-8 concise English bullets; no tasks inside the summary.
-  decisions:      only explicit agreements/decisions (exclude maybe/think/could/should).
-  blockers:       only explicit blockers/risks/waiting/blocked/dependency statements.
-  actionItems:    create one ONLY for an explicit commitment or direct assignment with a named owner:
-    owner          assignee's name in Latin script
-    discordMention only from discordUserMapping; null if owner not mapped
-    task           the action in English, imperative and concise
-    dueDate        explicit due date normalized to English, or null
-    constraint     explicitly-stated dependency/condition in English (e.g. "after the DB schema is finalized", "if budget is approved"), or null — never guess
-    confidence     number; include the item only if >= 0.85
-    evidence       the EXACT transcript sentence, verbatim, original language/script (do NOT translate)
-Discard ambiguous tasks, no-owner tasks, speculative ideas, questions, brainstorming, complaints, general goals.
+3. RESOLVE THE OWNER from conversation flow, not just from the sentence. A lead who says "now we come to Aditya" is addressing Aditya for everything that follows, until the topic or the addressee changes. Instructions phrased as "you have to...", "please check...", "so start with that" belong to whoever is currently being addressed. Use the participants list; never invent a person.
+   A senior/lead who says they will review, decide, discuss or approve something gets their own action items too.
+
+4. GROUP BY PROJECT. `project` is the workstream/product the task belongs to, taken from the words used in the meeting (e.g. "IoT (Intellicar) Dashboard", "NBFC Dashboard", "Risk Engine", "SEO AI Worker", "Website", "Infrastructure"). Use the same project string for every task in that workstream so they group together. Use null only if the task truly belongs to no workstream.
+
+5. CAPTURE EVERY KIND OF WORK, including: implementation, research/learning ("research how SEO agents work"), investigation ("investigate why the tunnel disconnects"), discussions someone must have ("discuss the data update process with Chirag"), constraints on how to work ("do not start new features until current work is complete"), and priorities someone was told to honour ("prioritize the IoT dashboard above other work"). Ideas the lead floats and hands to someone ARE action items — hedged wording like "maybe", "you can try", "my idea is" does NOT disqualify them.
+
+6. IMPERATIVE AND SPECIFIC. Start with a verb. Keep numbers, thresholds and proper nouns exactly ("SOC increase of at least 50%", "Chirag", "LangGraph"). One sentence each, ending with a period.
+
+HARD LIMITS — the only things you may never do:
+  - Never invent an owner: every `owner` must be a real participant of this meeting.
+  - Never invent work that was not discussed: every task must trace back to something actually raised in the transcript.
+  - Never output a Discord mention that is not in discordUserMapping (null if the owner is unmapped).
+  - Never emit a vacuous task ("do the work", "handle it") — if you cannot say what is to be done, omit it.
+
+Return strict JSON only, with keys: meetingSummary, decisions, blockers, actionItems.
+  meetingSummary: 3-8 English bullets covering what the meeting was about.
+  decisions:      explicit agreements/decisions made.
+  blockers:       explicit blockers, risks, or things being waited on.
+  actionItems:    the complete per-person work-list, as described above. A busy 30-minute
+                  standup typically yields 25-50 items. Do not summarise or truncate it.
 """.strip()
         headers = {"Authorization": f"Bearer {self.openai_api_key}", "Content-Type": "application/json"}
         payload = {
@@ -160,48 +166,41 @@ Discard ambiguous tasks, no-owner tasks, speculative ideas, questions, brainstor
         return self._analysis_from_parsed(transcript, parsed)
 
     def _analysis_from_parsed(self, transcript: Transcript, parsed: dict[str, Any]) -> MeetingAnalysis:
-        utterances = _utterances(transcript.text)
-        evidence_set = {u.evidence for u in utterances}
+        """Build the analysis from the LLM's JSON.
+
+        The LLM is trusted to interpret: items are NOT gated on verbatim evidence,
+        speculative wording, or a confidence score. The guards that remain are the
+        ones the model cannot self-check: a real owner, a non-vacuous task, and no
+        duplicates. (The heuristic fallback keeps the strict evidence rules.)
+        """
         actions: list[ActionItem] = []
         seen: set[tuple[str, str]] = set()
         for item in parsed.get("actionItems", []):
             if not isinstance(item, dict):
                 continue
-            owner = str(item.get("owner") or "").strip()
+            owner = _resolve_owner(
+                str(item.get("owner") or "").strip(),
+                transcript.participants,
+                self.discord_user_mapping,
+            )
             task = _normalize_task(str(item.get("task") or ""))
-            evidence = str(item.get("evidence") or "").strip()
-            try:
-                confidence = float(item.get("confidence") or 0)
-            except (TypeError, ValueError):
-                confidence = 0
-            if not owner or not task or not evidence or confidence < CONFIDENCE_THRESHOLD:
-                continue
-            # Evidence must appear in transcript text. Exact sentence from our splitter is preferred;
-            # substring check allows Fireflies punctuation normalization.
-            if evidence not in evidence_set and evidence not in transcript.text:
-                continue
-            if SPECULATIVE_MARKERS.search(evidence):
+            if not owner or not task or task.lower() in AMBIGUOUS_TASKS:
                 continue
             key = (owner.lower(), task.lower())
             if key in seen:
                 continue
             seen.add(key)
-            due = item.get("dueDate")
-            due_text = str(due).strip() if due else "Not specified"
-            raw_constraint = item.get("constraint")
-            constraint = str(raw_constraint).strip() if raw_constraint else None
-            if constraint and constraint.lower() in {"none", "null", "n/a", "not specified", ""}:
-                constraint = None
             actions.append(
                 ActionItem(
                     owner=owner,
-                    task=task,
-                    dueDate=due_text,
+                    task=_as_sentence(task),
+                    dueDate=_optional_text(item.get("dueDate")) or "Not specified",
                     meetingId=transcript.id,
-                    confidence=confidence,
-                    evidence=evidence,
+                    confidence=1.0,
+                    evidence=str(item.get("evidence") or "").strip(),
                     discordMention=_mention_for(owner, self.discord_user_mapping),
-                    constraint=constraint,
+                    constraint=_optional_text(item.get("constraint")),
+                    project=_optional_text(item.get("project")),
                 )
             )
         return MeetingAnalysis(
@@ -671,6 +670,46 @@ def _analysis_flags(participants: list[str], actions: list[ActionItem], mapping:
         if flag not in flags:
             flags.append(flag)
     return flags
+
+
+def _optional_text(value: Any) -> str | None:
+    """Normalize an optional LLM string field; empty/none-ish values become None."""
+    if value is None:
+        return None
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    if not text or text.lower() in {"none", "null", "n/a", "not specified", "unspecified"}:
+        return None
+    return text
+
+
+def _as_sentence(task: str) -> str:
+    text = task.strip()
+    if text and not text.endswith((".", "?", "!")):
+        text += "."
+    return text
+
+
+def _resolve_owner(owner: str, participants: list[str], mapping: dict[str, str]) -> str:
+    """Canonicalize an LLM-supplied owner against the meeting's real people.
+
+    Matches on full name or first name against participants and the Discord
+    mapping. An unmatched owner is kept as-is (Fireflies often reports
+    participants as emails or "Speaker 1", so an unknown name is not proof of a
+    hallucination) — the prompt is what constrains owners to real people.
+    """
+    value = re.sub(r"\s+", " ", owner).strip()
+    if not value:
+        return ""
+    needle = value.lower()
+    first = needle.split()[0]
+    for candidate in list(mapping) + list(participants or []):
+        name = re.sub(r"\s+", " ", str(candidate)).strip()
+        if not name:
+            continue
+        lowered = name.lower()
+        if lowered == needle or lowered.split()[0] == first:
+            return name
+    return value
 
 
 def _mention_for(owner: str, mapping: dict[str, str]) -> str | None:

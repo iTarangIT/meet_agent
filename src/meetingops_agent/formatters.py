@@ -1,29 +1,107 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 from .models import ActionItem, MeetingAnalysis, Task
+
 
 def truncate_discord(text: str, limit: int = 1900) -> str:
     return text if len(text) <= limit else text[: limit - 20].rstrip() + "\n...truncated"
 
 
-def format_meeting(analysis: MeetingAnalysis) -> str:
-    summary = _bullet_lines(analysis.summary, "No summary was recorded.")
-    return "\n".join(
-        [
-            f"📋 Meeting: {analysis.title}",
-            f"📅 Date: {_format_date_ddmmyyyy(analysis.date)}",
-            "",
-            "📝 Summary",
-            summary,
-            "",
-            "📌 Tasks",
-            "",
-            format_action_items(analysis.action_items),
-        ]
-    )
+NO_TASKS = "🗒️ No action items were assigned in this meeting."
+NO_NEW_MEETINGS = "✅ No new meetings since the last digest — nothing to assign."
+
+
+def format_meeting_messages(analysis: MeetingAnalysis, limit: int = 1900) -> list[str]:
+    """Render a meeting as Discord messages: a header, then one message per owner.
+
+    Owners are grouped into project sub-sections. A person whose list overflows
+    `limit` is split at a project boundary (never mid-list), with the project
+    heading repeated as "(cont.)".
+    """
+    header = f"📋 Tasks from: {analysis.title} — {_format_date_ddmmyyyy(analysis.date)}"
+    if not analysis.action_items:
+        return [f"{header}\n\n{NO_TASKS}"]
+    messages = [header]
+    for owner_key, items in _group_items_by_owner(analysis.action_items):
+        messages.extend(_owner_messages(owner_key, items, limit))
+    return messages
+
+
+def format_digest_messages(analyses: list[MeetingAnalysis], limit: int = 1900) -> list[str]:
+    """The 9:30 post: action items of every meeting since the last digest."""
+    if not analyses:
+        return [NO_NEW_MEETINGS]
+    messages: list[str] = []
+    for analysis in analyses:
+        messages.extend(format_meeting_messages(analysis, limit))
+    return messages
+
+
+def _group_items_by_owner(items: list[ActionItem]) -> list[tuple[str, list[ActionItem]]]:
+    groups: dict[str, list[ActionItem]] = {}
+    order: list[str] = []
+    for item in items:
+        key = item.discordMention or item.owner
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+    return [(key, groups[key]) for key in order]
+
+
+def _owner_sections(items: list[ActionItem]) -> list[tuple[str | None, list[str]]]:
+    """Project sections for one owner, in first-seen order; unprojected items first."""
+    sections: dict[str | None, list[str]] = {}
+    order: list[str | None] = []
+    for item in items:
+        project = (item.project or "").strip() or None
+        if project not in sections:
+            sections[project] = []
+            order.append(project)
+        sections[project].append(f"• {_clean_task(item.task)}.")
+    order.sort(key=lambda project: project is not None)  # stable: None first
+    return [(project, sections[project]) for project in order]
+
+
+def _owner_messages(owner_key: str, items: list[ActionItem], limit: int) -> list[str]:
+    head = f"👤 {owner_key}"
+    cont = f"{head} (cont.)"
+    messages: list[str] = []
+    current = head
+
+    for project, lines in _owner_sections(items):
+        heading = f"**{project}**" if project else None
+        budget = limit - len(cont) - (len(heading) + 4 if heading else 0) - 4
+        for index, chunk in enumerate(_split_lines(lines, budget)):
+            block_lines = ([f"{heading} (cont.)" if index else heading] if heading else []) + chunk
+            block = "\n\n" + "\n".join(block_lines)
+            if len(current) + len(block) > limit and current != head:
+                messages.append(current)
+                current = cont
+            current += block
+
+    messages.append(current)
+    return messages
+
+
+def _split_lines(lines: list[str], budget: int) -> list[list[str]]:
+    """Break bullet lines into groups that each fit within `budget` characters."""
+    budget = max(budget, 200)
+    chunks: list[list[str]] = []
+    chunk: list[str] = []
+    size = 0
+    for line in lines:
+        if chunk and size + len(line) + 1 > budget:
+            chunks.append(chunk)
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 1
+    if chunk:
+        chunks.append(chunk)
+    return chunks
 
 
 def format_summary_and_decisions(analysis: MeetingAnalysis) -> str:
@@ -37,84 +115,13 @@ def format_summary_and_decisions(analysis: MeetingAnalysis) -> str:
     )
 
 
-def format_action_items(items: list[ActionItem]) -> str:
-    trusted = [item for item in items if item.confidence >= 0.85 and item.evidence]
-    if not trusted:
-        return '"No action items were assigned during this meeting."'
-    groups: dict[str, list[ActionItem]] = {}
-    order: list[str] = []
-    for item in trusted:
-        key = item.discordMention or item.owner
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(item)
-    blocks = []
-    for key in order:
-        lines = [f"👤 {key}"]
-        lines.extend(_task_line(item) for item in groups[key])
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
-
-
-def _task_line(item: ActionItem) -> str:
-    timeline = f"by {item.dueDate}" if item.dueDate and item.dueDate != "Not specified" else "no deadline"
-    task = item.task.strip().rstrip(".")
-    line = f"• {task} — {timeline}"
-    if item.constraint and item.constraint.strip():
-        line += f"; {item.constraint.strip()}"
-    return line
-
-
 ALL_CLEAR = "✅ No open tasks — all clear!"
 
 
 def format_open_tasks(tasks: list[Task]) -> str:
-    """Render open tasks grouped per owner with a [#id] prefix (used by /todos)."""
-    if not tasks:
-        return "✅ No open tasks."
-    return _group_by_owner(tasks, _open_task_line)
-
-
-def format_digest(tasks: list[Task], today: date) -> str:
-    """Render the morning accountability digest, bucketed by urgency."""
+    """Open tasks grouped owner -> project, each line carrying its [#id] (used by /todos)."""
     if not tasks:
         return ALL_CLEAR
-
-    overdue: list[Task] = []
-    due_today: list[Task] = []
-    this_week: list[Task] = []
-    upcoming: list[Task] = []
-    no_deadline: list[Task] = []
-    end_of_week = _add_days(today, 6 - today.weekday())  # the coming Sunday
-
-    for task in tasks:
-        due = _parse_iso(task.due_date)
-        if due is None:
-            no_deadline.append(task)
-        elif due < today:
-            overdue.append(task)
-        elif due == today:
-            due_today.append(task)
-        elif due <= end_of_week:
-            this_week.append(task)
-        else:
-            upcoming.append(task)
-
-    sections = [f"📌 Open tasks — {today.strftime('%d/%m/%Y')}"]
-    for header, bucket, line_fn in (
-        ("⚠️ Overdue", overdue, lambda t: _digest_line(t, today, overdue=True)),
-        ("📅 Due today", due_today, lambda t: _digest_line(t, today)),
-        ("🗓️ This week", this_week, lambda t: _digest_line(t, today)),
-        ("📆 Upcoming", upcoming, lambda t: _digest_line(t, today)),
-        ("🗒️ No deadline", no_deadline, lambda t: _digest_line(t, today)),
-    ):
-        if bucket:
-            sections.append(header + "\n" + _group_by_owner(bucket, line_fn))
-    return "\n\n".join(sections)
-
-
-def _group_by_owner(tasks: list[Task], line_fn) -> str:
     groups: dict[str, list[Task]] = {}
     order: list[str] = []
     for task in tasks:
@@ -126,59 +133,38 @@ def _group_by_owner(tasks: list[Task], line_fn) -> str:
     blocks = []
     for key in order:
         lines = [f"👤 {key}"]
-        lines.extend(line_fn(task) for task in groups[key])
+        for project, project_tasks in _tasks_by_project(groups[key]):
+            if project:
+                lines.append(f"**{project}**")
+            lines.extend(_open_task_line(task) for task in project_tasks)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
 
+def _tasks_by_project(tasks: list[Task]) -> list[tuple[str | None, list[Task]]]:
+    groups: dict[str | None, list[Task]] = {}
+    order: list[str | None] = []
+    for task in tasks:
+        project = (task.project or "").strip() or None
+        if project not in groups:
+            groups[project] = []
+            order.append(project)
+        groups[project].append(task)
+    order.sort(key=lambda project: project is not None)  # stable: unprojected first
+    return [(project, groups[project]) for project in order]
+
+
 def _open_task_line(task: Task) -> str:
-    timeline = (
-        f"by {task.due_label}"
-        if task.due_label and task.due_label != "Not specified"
-        else "no deadline"
-    )
-    line = f"• [#{task.id}] {_clean_task(task.task)} — {timeline}"
+    line = f"• [#{task.id}] {_clean_task(task.task)}"
+    if task.due_label and task.due_label != "Not specified":
+        line += f" — by {task.due_label}"
     if task.constraint and task.constraint.strip():
         line += f"; {task.constraint.strip()}"
     return line
 
 
-def _digest_line(task: Task, today: date, overdue: bool = False) -> str:
-    due = _parse_iso(task.due_date)
-    if due is None:
-        suffix = "no deadline"
-    elif overdue:
-        days = (today - due).days
-        suffix = f"due {due.strftime('%d/%m')} ({days} day{'s' if days != 1 else ''} late)"
-    else:
-        suffix = f"due {due.strftime('%d/%m')}"
-    return f"• [#{task.id}] {_clean_task(task.task)} — {suffix}"
-
-
 def _clean_task(task: str) -> str:
     return task.strip().rstrip(".")
-
-
-def _add_days(value: date, days: int) -> date:
-    from datetime import timedelta
-
-    return value + timedelta(days=days)
-
-
-def _parse_iso(value: str | None) -> date | None:
-    if not value:
-        return None
-    try:
-        return date.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-def _bullet_lines(items: list[str], empty: str) -> str:
-    values = [item.strip() for item in items if item and item.strip()]
-    if not values:
-        values = [empty]
-    return "\n".join(f"• {item}" for item in values)
 
 
 def format_transcript(analysis: MeetingAnalysis) -> str:

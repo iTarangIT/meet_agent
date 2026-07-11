@@ -37,10 +37,11 @@ async def test_poll_once_dedupes_and_posts_once_in_new_format():
     assert await orch.poll_once() == 1
     assert await orch.poll_once() == 0
     assert fireflies.get_calls == 1
-    assert len(messages) == 1
-    assert "👤 Aditya" in messages[0]
-    assert "• Build the API — by Friday" in messages[0]
-    assert "🚨" not in messages[0]
+    # A meeting posts as a run of messages: header, then one per owner.
+    assert messages[0].startswith("📋 Tasks from: Ops")
+    assert "👤 Aditya" in messages[1]
+    assert "• Build the API." in messages[1]
+    assert all("🚨" not in message for message in messages)
 
 
 async def test_rate_limit_from_get_transcript_propagates():

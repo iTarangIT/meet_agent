@@ -4,7 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-MeetingOps Agent is a standalone Python service that polls Fireflies for completed meeting transcripts, extracts structured meeting intelligence (summary, decisions, blockers, action items), and posts one summary per meeting to Discord. It also serves Discord slash commands for querying runtime state. All state is **in-memory only** — there is no database, cache, or external task store, and restarting clears everything (this is intentional, not a TODO).
+MeetingOps Agent is a standalone Python service that polls Fireflies for completed meeting transcripts, extracts a complete per-person work-list from each one, and posts it to Discord — grouped owner → project. It also runs a **daily 9:30 IST post** of the action items from every meeting held since the previous post, and serves slash commands for querying and managing tasks.
+
+State is persisted in SQLite (`DATABASE_PATH`, default `./data/meetingops.db`): processed meetings, analyses, transcripts, a unified `tasks` table (manual + meeting-extracted), and a `meta` key-value table holding the digest watermark. `RuntimeStore` also works store-less (tests pass no store), so every task path has a memory-only mirror.
 
 ## Commands
 
@@ -31,13 +33,29 @@ Data flows in one direction: **Fireflies → analyzer → runtime store → form
 - **`fireflies.py`** — `FirefliesClient` wraps the Fireflies GraphQL API. `list_completed_transcripts` fetches lightweight metadata (no sentence arrays) to limit rate-limit pressure; `get_transcript` then fetches the full transcript only for unprocessed meetings. Rate limiting (HTTP 429 or GraphQL `too_many_requests`) raises `FirefliesRateLimitError` carrying a `retry_after` datetime. Fireflies field names/shapes vary, so parsing is defensive (multiple fallback keys, dict-or-list handling, ms-vs-s timestamp normalization).
 - **`analyzer.py`** — `TranscriptAnalyzer` turns a `Transcript` into a `MeetingAnalysis`. **Two paths:** if `OPENAI_API_KEY` + a session are present it calls an OpenAI-compatible chat endpoint (`_analyze_with_llm`); otherwise (or if the LLM call throws) it falls back to deterministic regex heuristics (`_analyze_heuristically`). The fallback is deliberate — an LLM failure must never stop polling.
 - **`orchestrator.py`** — `MeetingOpsOrchestrator.poll_once()` ties it together: list → skip already-processed IDs → fetch → analyze → store → notify. A failure on one transcript posts a `🚨 Transcript Processing Failed` message and continues to the next; it does not abort the poll.
-- **`runtime.py`** — `RuntimeStore` holds all process state (processed IDs, analyses, transcripts, tasks) and answers queries (`latest`, `pending_tasks`, `search`).
-- **`formatters.py`** — pure functions that render `MeetingAnalysis`/`ActionItem` into the exact Discord text format. `truncate_discord` enforces the message length cap.
+- **`runtime.py`** — `RuntimeStore` holds process state and is the single entry point to the task table (`open_tasks`, `add_manual_task`, `complete_task`, `meetings_since_digest`). `_rows_for_analysis` turns a `MeetingAnalysis` into idempotent task rows keyed on `(meeting_id, ordinal)` — `ordinal` is the index in the *full* `action_items` list, so re-analysis never re-identifies a task and a `done` task is never revived.
+- **`dates.py`** — stdlib-only leaf module: `today_in_tz`, `time_in_tz`, `parse_base_date`, and `anchor_due` (turns a relative label like "Friday"/"kal" into an absolute ISO date against the meeting date). Used by manual tasks; meeting posts no longer render dates.
+- **`formatters.py`** — pure functions rendering `MeetingAnalysis`/`Task` into Discord text. `format_meeting_messages` and `format_digest_messages` return **lists of messages**; `format_open_tasks` renders `/todos`.
 - **`discord_bot.py`** — `MeetingOpsBot` (discord.py `commands.Bot`). Owns the `aiohttp` session, the `@tasks.loop` poller (`fireflies_poll`), and all slash command registration (`register_commands`). On rate-limit it widens the poll interval until `retry_after`; it de-dupes repeated sync-failure messages via `_last_sync_failure`.
 
-### Core invariant: never invent data
+### Core behaviour: completeness, with the owner as the guard
 
-The single most important behavioral rule, enforced in both analyzer paths: **only create an action item from an explicit commitment or direct assignment** — with a named owner, exact-transcript evidence, and confidence ≥ `CONFIDENCE_THRESHOLD` (0.85). Ideas, questions, brainstorming, complaints, general goals, missing/ambiguous owners, and speculative wording are all discarded. The LLM path additionally re-validates every returned item against the actual transcript text (`evidence_set`) and the `SPECULATIVE_MARKERS` regex before trusting it — the model is not trusted to self-police. When touching the analyzer, preserve these guards; tests assert the exact extracted tuples.
+The two analyzer paths deliberately obey **different rules**, and this is the thing most likely to be "fixed" by mistake:
+
+- **LLM path (`_analyze_with_llm` → `_analysis_from_parsed`) — interpret freely.** The team's meetings are rambling Hinglish standups where work is assigned in fragments and hedged wording ("maybe you can", "my idea is", "so please try"). A verbatim-evidence rule made the bot emit ~1 task for a 40-task meeting, so it was removed: LLM items are **not** gated on evidence, a `SPECULATIVE_MARKERS` regex, or a confidence score. The model is expected to rewrite, decompose one remark into several atomic bullets, and infer the owner from conversation flow. What remains enforced in code: a non-empty owner (canonicalized against `participants`/`discord_user_mapping` by `_resolve_owner`), a non-vacuous task, and no `(owner, task)` duplicates. Everything else is enforced by the system prompt.
+- **Heuristic path (`_analyze_heuristically`) — stay strict.** It runs unsupervised when OpenAI is down, so it keeps the original guards: explicit assignment patterns only, `CONFIDENCE_THRESHOLD` (0.85), and `SPECULATIVE_MARKERS`. Do not relax these to "match" the LLM path.
+
+`ActionItem.project` is the workstream ("IoT (Intellicar) Dashboard", "Infrastructure"); it drives the sub-headings under each owner. `None` means the item renders directly under the owner's name.
+
+### Discord output is multi-message
+
+A meeting post exceeds Discord's 2,000-char cap, so `format_meeting_messages(analysis, limit)` returns a **list**: a header, then one message per owner, split at a project boundary (heading repeated as `(cont.)`) if a single person overflows. `notify` is called once per message. Never collapse this back into one `truncate_discord`'d string — truncation silently drops people's tasks.
+
+The meeting post carries **no due dates, no `[#id]`, no confidence, no summary/decisions** — action items only. `/todos` is the surface that shows ids and due dates.
+
+### The 9:30 IST post
+
+`daily_digest` (a `@tasks.loop(time=...)` with a tz-aware `datetime.time`) posts `format_digest_messages(store.meetings_since_digest())` to `settings.discord_channel_id` — *not* the mutable `notification_channel_id`. `meetings_since_digest()` reads the `last_digest_at` watermark from the `meta` table and returns every analysis stored after it (so an evening meeting's tasks land the next morning); with no watermark yet it returns only the latest meeting, so the first run after a deploy doesn't dump the backlog. `post_daily_digest` advances the watermark; `/digest` previews without advancing it.
 
 ### Multilingual handling
 

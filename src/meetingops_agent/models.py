@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-# Minimum confidence for an action item to be trusted/surfaced. Shared so the
-# analyzer, formatters, and task sync never drift apart.
+# Minimum confidence for a *heuristically* extracted action item to be trusted.
+# The LLM path does not gate on confidence: it is allowed to interpret the
+# discussion, so its items carry confidence 1.0 and no verbatim evidence.
 CONFIDENCE_THRESHOLD = 0.85
 
 
@@ -56,6 +57,9 @@ class ActionItem:
     discordMention: str | None = None
     status: str = "pending"
     constraint: str | None = None
+    # Workstream the task belongs to, e.g. "IoT (Intellicar) Dashboard". Drives
+    # the sub-headings under each owner in the Discord post.
+    project: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +72,7 @@ class ActionItem:
             "discordMention": self.discordMention,
             "status": self.status,
             "constraint": self.constraint,
+            "project": self.project,
         }
 
     @classmethod
@@ -82,6 +87,7 @@ class ActionItem:
             discordMention=d.get("discordMention"),
             status=d.get("status", "pending"),
             constraint=d.get("constraint"),
+            project=d.get("project"),
         )
 
 
@@ -101,6 +107,7 @@ class Task:
     discord_mention: str | None
     status: str = "pending"  # 'pending' | 'done'
     created_at: str | None = None
+    project: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,11 +123,13 @@ class Task:
             "discord_mention": self.discord_mention,
             "status": self.status,
             "created_at": self.created_at,
+            "project": self.project,
         }
 
     @classmethod
     def from_row(cls, row: Any) -> "Task":
         """Build a Task from a sqlite3.Row (maps constraint_text -> constraint)."""
+        keys = row.keys() if hasattr(row, "keys") else []
         return cls(
             id=row["id"],
             source=row["source"],
@@ -134,6 +143,7 @@ class Task:
             discord_mention=row["discord_mention"],
             status=row["status"],
             created_at=row["created_at"],
+            project=row["project"] if "project" in keys else None,
         )
 
 
@@ -194,6 +204,7 @@ class MeetingAnalysis:
                 {
                     "owner": item.owner,
                     "discordMention": item.discordMention,
+                    "project": item.project,
                     "task": item.task,
                     "dueDate": None if item.dueDate == "Not specified" else item.dueDate,
                     "confidence": item.confidence,
@@ -201,6 +212,5 @@ class MeetingAnalysis:
                     "constraint": item.constraint,
                 }
                 for item in self.action_items
-                if item.confidence >= CONFIDENCE_THRESHOLD and item.evidence
             ],
         }

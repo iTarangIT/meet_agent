@@ -5,10 +5,12 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from .dates import anchor_due, parse_base_date
-from .models import CONFIDENCE_THRESHOLD, MeetingAnalysis, Task, Transcript
+from .models import MeetingAnalysis, Task, Transcript
 from .store import MeetingStore
 
 logger = logging.getLogger(__name__)
+
+LAST_DIGEST_KEY = "last_digest_at"
 
 
 def _now_iso() -> str:
@@ -16,15 +18,16 @@ def _now_iso() -> str:
 
 
 def _rows_for_analysis(analysis: MeetingAnalysis) -> list[dict]:
-    """Build idempotent task rows for a meeting's trusted action items.
+    """Build idempotent task rows for a meeting's action items.
 
     ordinal is the index in the *full* action_items list (a stable natural key),
-    so re-analysis never shifts an existing task's identity.
+    so re-analysis never shifts an existing task's identity. Every item with an
+    owner and a task becomes a row: the analyzer already decided what is real.
     """
     base = parse_base_date(analysis.date)
     rows: list[dict] = []
     for index, item in enumerate(analysis.action_items):
-        if not (item.confidence >= CONFIDENCE_THRESHOLD and item.evidence):
+        if not (item.owner and item.task):
             continue
         rows.append(
             {
@@ -39,6 +42,7 @@ def _rows_for_analysis(analysis: MeetingAnalysis) -> list[dict]:
                 "discord_mention": item.discordMention,
                 "status": "pending",
                 "created_at": _now_iso(),
+                "project": item.project,
             }
         )
     return rows
@@ -113,6 +117,7 @@ class RuntimeStore:
             discord_mention=row.get("discord_mention"),
             status=row.get("status", "pending"),
             created_at=row.get("created_at"),
+            project=row.get("project"),
         )
 
     def save_analysis(self, transcript: Transcript, analysis: MeetingAnalysis, posted: bool = False) -> None:
@@ -141,6 +146,26 @@ class RuntimeStore:
     @property
     def latest(self) -> MeetingAnalysis | None:
         return self.analyses[-1] if self.analyses else None
+
+    # --- digest watermark ----------------------------------------------------
+
+    def meetings_since_digest(self) -> list[MeetingAnalysis]:
+        """Meetings processed since the last digest went out, oldest first.
+
+        With no watermark yet (first run after deploy) this is just the most
+        recent meeting — so the first digest does not dump the whole backlog.
+        """
+        if not self.store:
+            return [self.latest] if self.latest else []
+        watermark = self.store.get_meta(LAST_DIGEST_KEY)
+        if not watermark:
+            payload = self.store.latest_analysis()
+            return [MeetingAnalysis.from_dict(payload)] if payload else []
+        return [MeetingAnalysis.from_dict(p) for p in self.store.analyses_since(watermark)]
+
+    def mark_digest_posted(self) -> None:
+        if self.store:
+            self.store.set_meta(LAST_DIGEST_KEY, _now_iso())
 
     # --- task queries & lifecycle -------------------------------------------
 
