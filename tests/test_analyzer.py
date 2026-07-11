@@ -170,6 +170,7 @@ def test_structured_json_schema_uses_null_due_date_when_absent():
         {
             "owner": "Rahul",
             "discordMention": "<@234>",
+            "project": None,  # the heuristic path does not infer a workstream
             "task": "Finish the dashboard",
             "dueDate": None,
             "confidence": 0.9,
